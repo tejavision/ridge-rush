@@ -1,0 +1,1130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#07080f" />
+<title>RIDGE RUSH</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#07080f;overflow:hidden;
+    touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;width:100%;height:100%}
+  #diag{position:fixed;left:0;top:0;font:12px monospace;color:#0f0;background:#000a;white-space:pre;display:none;z-index:9}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="diag"></div>
+<script>
+"use strict";
+/* ============================================================
+   RIDGE RUSH - 2D hill racer. Original art, own physics.
+   Divine Studio. Single file, no libraries, offline.
+   ============================================================ */
+
+/* ---------- canvas ---------- */
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d", { alpha: false });
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.max(320, window.innerWidth);
+  H = Math.max(240, window.innerHeight);
+  cv.width = Math.round(W * DPR);
+  cv.height = Math.round(H * DPR);
+  cv.style.width = W + "px";
+  cv.style.height = H + "px";
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 120));
+resize();
+
+/* ---------- tunables ---------- */
+const GRAV      = 1650;   // world units / s^2
+const PPM       = 17;     // pixels per metre (for the distance readout)
+const DX        = 5;      // terrain sample spacing (world units)
+
+const CAR = {
+  m: 1, hw: 34, hh: 11,                 // half width / half height of body
+  roofX: -8, roofY: -25,                // top of the cab: touching the ground here ends the run
+  invI: 1 / 470,
+  susRest: 15, susMaxComp: 11, susMaxExt: 7,
+  kSus: 330, cSus: 9, kStop: 4200, cStop: 34,
+  kLat: 4000, cLat: 45,
+  torque: 31000, brakeTorque: 15000, vmax: 720, mu: 1.6,
+  wheelI: 38.4,                  // 0.5*m*r^2
+  drag: 0.00095, roll: 26,
+  airTorque: 4.2,
+  wheelR: 16, wheelM: 0.3
+};
+
+const FUEL_MAX = 100, FUEL_IDLE = 0.7, FUEL_GAS = 2.2, FUEL_CAN = 46;
+
+/* ---------- seeded value noise ---------- */
+function hash1(n) {
+  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+  return s - Math.floor(s);
+}
+function vnoise(x) {
+  const i = Math.floor(x), f = x - i;
+  const a = hash1(i), b = hash1(i + 1);
+  const t = f * f * (3 - 2 * f);
+  return a + (b - a) * t;
+}
+
+/* ---------- terrain (infinite, deterministic, slope-limited) ---------- */
+const terrY = new Map();
+let fillMax = -600;
+
+function hillHeight(x) {
+  // returns height above the baseline (positive = up)
+  const prog = Math.min(1, Math.max(0, x) / 24000);
+  const grow = 0.78 + 0.62 * prog;
+  let h = 0;
+  h += 216 * vnoise(x * 0.00050 + 11.3);
+  h += 135 * vnoise(x * 0.00130 + 3.7);
+  h += 62  * vnoise(x * 0.00400 + 21.1);
+  h += 24  * vnoise(x * 0.01050 + 5.5);
+  h += 11  * vnoise(x * 0.02400 + 9.2);
+  h -= 224;                    // centre around zero
+  return h * grow;
+}
+
+const MAX_UP = 0.62, MAX_DOWN = 0.92;   // slope limits (dy/dx) so nothing is a wall
+
+function groundY(x) {
+  // world y of the terrain surface (y grows downward); generated left to right,
+  // each sample limited against the one before so no unclimbable faces exist
+  const i = Math.round(x / DX);
+  if (i > fillMax) {
+    for (let k = fillMax + 1; k <= i; k++) {
+      let y = -hillHeight(k * DX);
+      const prev = terrY.get(k - 1);
+      if (prev !== undefined) {
+        if (prev - y > DX * MAX_UP) y = prev - DX * MAX_UP;
+        else if (y - prev > DX * MAX_DOWN) y = prev + DX * MAX_DOWN;
+      }
+      terrY.set(k, y);
+    }
+    fillMax = i;
+  }
+  return terrY.get(i);
+}
+
+/* exact surface height at x, linear between samples (matches collision) */
+function surfaceY(x) {
+  const fi = x / DX;
+  const i = Math.floor(fi);
+  const f = fi - i;
+  const a = groundY(i * DX);
+  const b = groundY((i + 1) * DX);
+  return a + (b - a) * f;
+}
+
+function surfaceNormal(x) {
+  const d = (surfaceY(x + 2) - surfaceY(x - 2)) / 4;
+  const len = Math.hypot(1, d);
+  return { x: -d / len, y: -1 / len };   // points up out of the ground
+}
+
+/* circle vs terrain: deepest penetration across the nearby segments */
+function circleHit(cx, cy, r) {
+  const i0 = Math.floor((cx - r) / DX) - 1;
+  const i1 = Math.ceil((cx + r) / DX) + 1;
+  let best = 0, bnx = 0, bny = -1, bhx = 0, bhy = 0;
+  for (let i = i0; i <= i1; i++) {
+    const ax = i * DX, ay = groundY(ax);
+    const bx = (i + 1) * DX, by = groundY(bx);
+    const ex = bx - ax, ey = by - ay;
+    const L2 = ex * ex + ey * ey;
+    let t = ((cx - ax) * ex + (cy - ay) * ey) / L2;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const px = ax + ex * t, py = ay + ey * t;
+    let dx = cx - px, dy = cy - py;
+    let d = Math.hypot(dx, dy);
+    let nx, ny;
+    if (d < 0.0001) { nx = 0; ny = -1; d = 0; }
+    else { nx = dx / d; ny = dy / d; }
+    const pen = r - d;
+    if (pen > best) { best = pen; bnx = nx; bny = ny; bhx = px; bhy = py; }
+  }
+  return { pen: best, nx: bnx, ny: bny, px: bhx, py: bhy };
+}
+
+/* point vs terrain (for chassis corners) */
+function pointPen(px, py) {
+  const sy = surfaceY(px);
+  const n = surfaceNormal(px);
+  const d = (py - sy) * n.y;   // n.y < 0, so d < 0 when the point is below the surface
+  return -d;                   // positive = penetration depth
+}
+
+/* ---------- world objects (coins, fuel) ---------- */
+const items = [];        // {x,y,type,got,ph}
+let genX = 0;            // how far the item generator has run
+const rnd = (() => { let s = 12345; return () => (s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff; })();
+
+function generateItemsTo(x) {
+  while (genX < x) {
+    const gap = 380 + rnd() * 520;
+    genX += gap;
+    const gy = surfaceY(genX);
+    if (rnd() < 0.16) {
+      items.push({ x: genX, y: gy - 30, type: "fuel", got: false, ph: rnd() * 6.28 });
+    } else {
+      const n = 3 + Math.floor(rnd() * 3);
+      for (let k = 0; k < n; k++) {
+        const cx = genX + k * 34;
+        items.push({ x: cx, y: surfaceY(cx) - 34 - Math.sin(k / (n - 1) * Math.PI) * 22, type: "coin", got: false, ph: rnd() * 6.28 });
+      }
+    }
+  }
+}
+
+/* ---------- game state ---------- */
+const S = {
+  phase: "ready",              // ready | run | over
+  dist: 0, best: 0, coins: 0, fuel: FUEL_MAX,
+  overReason: "",
+  camX: 0, camY: 0, shake: 0,
+  gas: false, brake: false,
+  runTime: 0, maxDist: 0, airTime: 0, flips: 0, crashT: 0
+};
+
+const car = {
+  x: 0, y: 0, vx: 0, vy: 0, a: 0, va: 0,
+  invM: 1 / CAR.m, invI: CAR.invI,
+  wheels: [
+    { lx: -26, ly: 0, x: 0, y: 0, vx: 0, vy: 0, spin: 0, spinVel: 0,
+      drive: 1, contact: false, nForce: 0, nx: 0, ny: -1, slide: 0 },
+    { lx: 26, ly: 0, x: 0, y: 0, vx: 0, vy: 0, spin: 0, spinVel: 0,
+      drive: 0, contact: false, nForce: 0, nx: 0, ny: -1, slide: 0 }
+  ]
+};
+const invMw = 1 / CAR.wheelM;
+
+function resetCar(x0) {
+  const x = x0 === undefined ? 90 : x0;
+  const sy = surfaceY(x);
+  const slope = Math.atan2(surfaceY(x + 6) - surfaceY(x - 6), 12);
+  car.x = x;
+  car.y = sy - CAR.susRest - CAR.wheelR - 6;
+  car.a = slope;
+  car.vx = 0; car.vy = 0; car.va = 0;
+  for (const w of car.wheels) {
+    const ca = Math.cos(car.a), sa = Math.sin(car.a);
+    const ux = -sa, uy = ca;
+    w.x = car.x + ca * w.lx + ux * w.ly + ux * CAR.susRest;
+    w.y = car.y + sa * w.lx + uy * w.ly + uy * CAR.susRest;
+    w.vx = 0; w.vy = 0; w.spin = 0; w.spinVel = 0; w.contact = false;
+  }
+}
+
+function resetWheels() {
+  const ca = Math.cos(car.a), sa = Math.sin(car.a);
+  const ux = -sa, uy = ca;
+  for (const w of car.wheels) {
+    w.x = car.x + ca * w.lx + ux * w.ly + ux * CAR.susRest;
+    w.y = car.y + sa * w.lx + uy * w.ly + uy * CAR.susRest;
+    w.vx = 0; w.vy = 0;
+  }
+}
+
+function startRun() {
+  S.phase = "run";
+  S.dist = 0; S.coins = 0; S.fuel = FUEL_MAX;
+  S.overReason = ""; S.runTime = 0; S.maxDist = 0; S.flips = 0;
+  S.gas = false; S.brake = false;
+  items.length = 0;
+  genX = 200;
+  generateItemsTo(2400);
+  resetCar(90);
+  S.camX = car.x; S.camY = car.y;
+}
+
+/* ---------- physics ---------- */
+function step(dt) {
+  const c = car;
+  const ca = Math.cos(c.a), sa = Math.sin(c.a);
+  const ux = -sa, uy = ca;        // chassis "down"
+  const xx = ca, xy = sa;         // chassis "forward"
+
+  let fx = 0, fy = 0, tq = 0;
+  c.vy += GRAV * dt;
+  for (const w of c.wheels) w.vy += GRAV * dt;
+
+  let anyContact = false;
+  for (const w of c.wheels) {
+    if (w.contact) anyContact = true;
+
+    const ax = c.x + xx * w.lx + ux * w.ly;
+    const ay = c.y + xy * w.lx + uy * w.ly;
+    const rx = ax - c.x, ry = ay - c.y;
+
+    const dx = w.x - ax, dy = w.y - ay;
+    const s = dx * ux + dy * uy;         // travel below the anchor
+    const lat = dx * xx + dy * xy;       // should stay 0
+
+    const cvx = c.vx - c.va * ry, cvy = c.vy + c.va * rx;
+    const rvx = w.vx - cvx, rvy = w.vy - cvy;
+    const vU = rvx * ux + rvy * uy;
+    const vX = rvx * xx + rvy * xy;
+
+    /* suspension spring */
+    let fS = -CAR.kSus * (s - CAR.susRest) - CAR.cSus * vU;
+    const comp = CAR.susRest - s;
+    if (comp > CAR.susMaxComp) {
+      fS += CAR.kStop * (comp - CAR.susMaxComp) - CAR.cStop * vU;
+    } else if (-comp > CAR.susMaxExt) {
+      fS -= CAR.kStop * (-comp - CAR.susMaxExt) + CAR.cStop * vU;
+    }
+    if (fS > 26000) fS = 26000; else if (fS < -26000) fS = -26000;
+    w.nForce = Math.max(0, fS);
+
+    let fwx = ux * fS, fwy = uy * fS;
+    w.vx += fwx * invMw * dt; w.vy += fwy * invMw * dt;
+    fx -= fwx; fy -= fwy;
+    tq += rx * (-fwy) - ry * (-fwx);
+
+    /* lateral link (keeps the wheel in line with the chassis) */
+    const fL = -CAR.kLat * lat - CAR.cLat * vX;
+    const flx = xx * fL, fly = xy * fL;
+    w.vx += flx * invMw * dt; w.vy += fly * invMw * dt;
+    fx -= flx; fy -= fly;
+    tq += rx * (-fly) - ry * (-flx);
+  }
+
+  /* air control */
+  if (!anyContact) {
+    if (S.gas) c.va -= CAR.airTorque * dt;
+    if (S.brake) c.va += CAR.airTorque * dt;
+  }
+
+  /* drag + angular damping */
+  fx -= c.vx * Math.abs(c.vx) * CAR.drag;
+  fy -= c.vy * Math.abs(c.vy) * CAR.drag * 0.35;
+  tq -= c.va * 90;
+
+  /* integrate */
+  c.vx += fx * c.invM * dt; c.vy += fy * c.invM * dt;
+  c.va += tq * c.invI * dt;
+  c.x += c.vx * dt; c.y += c.vy * dt; c.a += c.va * dt;
+  for (const w of c.wheels) { w.x += w.vx * dt; w.y += w.vy * dt; }
+
+  /* wheel vs ground */
+  const speedFwd = c.vx * xx + c.vy * xy;
+  for (const w of c.wheels) {
+    const hit = circleHit(w.x, w.y, CAR.wheelR);
+    w.contact = hit.pen > 0;
+    if (!w.contact) {
+      w.spinVel *= 0.998;
+      w.slide *= 0.9;
+      w.spin += w.spinVel * dt;
+      continue;
+    }
+    w.nx = hit.nx; w.ny = hit.ny;
+    const corr = hit.pen > 3 ? 3 : hit.pen;
+    w.x += hit.nx * corr;
+    w.y += hit.ny * corr;
+
+    const tx = -hit.ny, ty = hit.nx;
+    const vn = w.vx * hit.nx + w.vy * hit.ny;
+    if (vn < 0) {
+      const e = 0.04;
+      w.vx -= (1 + e) * vn * hit.nx;
+      w.vy -= (1 + e) * vn * hit.ny;
+    }
+
+    /* --- engine torque on the wheel --- */
+    const wSpeed = w.vx * xx + w.vy * xy;
+    if (S.gas && w.drive) {
+      const fade = Math.max(0, 1 - wSpeed / CAR.vmax);
+      w.spinVel += (CAR.torque * fade / CAR.wheelI) * dt;
+    }
+    if (S.brake) {
+      if (wSpeed > 45) {
+        const bt = CAR.brakeTorque * dt / CAR.wheelI;
+        w.spinVel = w.spinVel > 0 ? Math.max(0, w.spinVel - bt) : Math.min(0, w.spinVel + bt);
+      } else if (w.drive) {
+        w.spinVel -= (CAR.torque * 0.55 / CAR.wheelI) * dt;
+      }
+    }
+    /* rolling resistance */
+    w.spinVel -= w.spinVel * 0.35 * dt;
+
+    /* --- tyre friction from the slip between spin and ground speed --- */
+    const R = CAR.wheelR, mw = CAR.wheelM, Iw = CAR.wheelI;
+    const vT = w.vx * tx + w.vy * ty;
+    const slip = w.spinVel * R - vT;
+    let j = slip / (1 / mw + R * R / Iw);
+    const lim = CAR.mu * Math.max(0, w.nForce) * dt;
+    const clamped = Math.abs(j) > lim;
+    if (j > lim) j = lim; else if (j < -lim) j = -lim;
+    w.vx += j * tx * invMw;
+    w.vy += j * ty * invMw;
+    w.spinVel -= j * R / Iw;
+    w.slide = clamped ? Math.min(1, w.slide + 0.25) : Math.max(0, w.slide - 0.12);
+    w.spin += w.spinVel * dt;
+  }
+
+  /* chassis vs ground: 4 corners + roof + belly */
+  const pts = [
+    [-CAR.hw, -CAR.hh], [CAR.hw, -CAR.hh],
+    [-CAR.hw, CAR.hh], [CAR.hw, CAR.hh],
+    [CAR.roofX, CAR.roofY], [-CAR.hw + 6, -CAR.hh - 12], [CAR.hw - 4, -CAR.hh - 2]
+  ];
+  let roofPen = 0;
+  for (const p of pts) {
+    const px = c.x + xx * p[0] + ux * p[1];
+    const py = c.y + xy * p[0] + uy * p[1];
+    const pen = pointPen(px, py);
+    if (p[0] === CAR.roofX && p[1] === CAR.roofY) roofPen = pen;
+    if (pen <= 0) continue;
+    const n = surfaceNormal(px);
+    const corr = pen > 3 ? 3 : pen;
+    c.x += n.x * corr; c.y += n.y * corr;
+    const rx = px - c.x, ry = py - c.y;
+    const vpx = c.vx - c.va * ry, vpy = c.vy + c.va * rx;
+    const vn = vpx * n.x + vpy * n.y;
+    if (vn < 0) {
+      const rn = rx * n.y - ry * n.x;
+      const inv = c.invM + rn * rn * c.invI;
+      const jn = -(1 + 0.02) * vn / inv;
+      c.vx += jn * n.x * c.invM; c.vy += jn * n.y * c.invM;
+      c.va += rn * jn * c.invI;
+      const tx2 = -n.y, ty2 = n.x;
+      const vt2 = vpx * tx2 + vpy * ty2;
+      let jt = -vt2 / inv;
+      const l2 = 0.9 * jn;
+      if (jt > l2) jt = l2; else if (jt < -l2) jt = -l2;
+      c.vx += jt * tx2 * c.invM; c.vy += jt * ty2 * c.invM;
+      c.va += rn * jt * c.invI;
+    }
+  }
+
+  /* crash: the cab roof (where the driver's head is) touches the ground */
+  if (S.phase === "run" && roofPen > 1.5) crash("flipped");
+
+  /* speed sanity clamp */
+  const sp = Math.hypot(c.vx, c.vy);
+  if (sp > 2600) { c.vx *= 2600 / sp; c.vy *= 2600 / sp; }
+  if (c.va > 26) c.va = 26; else if (c.va < -26) c.va = -26;
+}
+
+function crash(reason) {
+  if (S.phase !== "run") return;
+  S.phase = "over";
+  S.overReason = reason;
+  S.shake = 1;
+  if (S.dist > S.best) { S.best = S.dist; saveBest(); }
+}
+
+/* ---------- per-frame game update ---------- */
+function update(dt) {
+  if (S.phase === "run") {
+    S.runTime += dt;
+    /* fuel */
+    let burn = FUEL_IDLE;
+    if (S.gas) burn += FUEL_GAS;
+    S.fuel = Math.max(0, S.fuel - burn * dt);
+    if (S.fuel <= 0) crash("out of fuel");
+
+    S.dist = Math.max(0, (car.x - 90) / PPM);
+    if (S.dist > S.maxDist) S.maxDist = S.dist;
+
+    /* items */
+    generateItemsTo(car.x + 3000);
+    for (const it of items) {
+      if (it.got) continue;
+      const dx = it.x - car.x, dy = it.y - car.y;
+      if (dx * dx + dy * dy > 58 * 58) continue;
+      it.got = true;
+      if (it.type === "coin") { S.coins++; }
+      else { S.fuel = Math.min(FUEL_MAX, S.fuel + FUEL_CAN); }
+    }
+    /* drop far-behind items */
+    while (items.length && items[0].x < car.x - 4000) items.shift();
+
+    if (S.fuel <= 0) S.phase = "over";
+  } else {
+    S.gas = false; S.brake = false;
+  }
+  S.shake *= 0.9;
+}
+
+function saveBest() { try { localStorage.setItem("ridgerush.best", String(Math.round(S.best))); } catch (e) {} }
+function loadBest() { try { const v = localStorage.getItem("ridgerush.best"); if (v) S.best = parseFloat(v) || 0; } catch (e) {} }
+
+/* ---------- camera ---------- */
+function camScale() {
+  let sc = Math.min(W / 560, H / 280);
+  if (H > W) sc = Math.max(sc, H / 760);      // portrait: keep the car a usable size
+  return Math.max(0.5, Math.min(1.9, sc));
+}
+
+function updateCamera(dt) {
+  const targetX = car.x + car.vx * 0.14 + 60;
+  const targetY = car.y - 26;
+  const kx = 1 - Math.pow(0.0015, dt), ky = 1 - Math.pow(0.02, dt);
+  S.camX += (targetX - S.camX) * kx;
+  S.camY += (targetY - S.camY) * ky;
+}
+
+/* ---------- sky ---------- */
+const stars = [];
+(function () {
+  for (let i = 0; i < 90; i++) {
+    stars.push({ x: hash1(i * 3.1), y: hash1(i * 7.7 + 5), r: 0.5 + hash1(i * 2.3) * 1.4, p: 0.02 + hash1(i * 5.5) * 0.05 });
+  }
+})();
+
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#05060f");
+  g.addColorStop(0.45, "#0d1030");
+  g.addColorStop(0.75, "#1a1140");
+  g.addColorStop(1, "#2a1450");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  /* horizon glow */
+  const hg = ctx.createLinearGradient(0, H * 0.42, 0, H * 0.85);
+  hg.addColorStop(0, "rgba(124,77,255,0)");
+  hg.addColorStop(0.65, "rgba(124,77,255,0.20)");
+  hg.addColorStop(1, "rgba(60,231,196,0.10)");
+  ctx.fillStyle = hg;
+  ctx.fillRect(0, H * 0.42, W, H * 0.45);
+
+  /* stars, faint parallax */
+  ctx.fillStyle = "#cfe4ff";
+  for (const s of stars) {
+    const sx = (s.x * W - S.camX * s.p) % W;
+    const x = sx < 0 ? sx + W : sx;
+    ctx.globalAlpha = 0.25 + s.r * 0.35;
+    ctx.fillRect(x, s.y * H * 0.55, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+
+  /* moon */
+  const mx = W * 0.8, my = H * 0.2, mr = Math.min(W, H) * 0.075;
+  const mg = ctx.createRadialGradient(mx, my, mr * 0.2, mx, my, mr * 3.2);
+  mg.addColorStop(0, "rgba(150,200,255,0.22)");
+  mg.addColorStop(1, "rgba(150,200,255,0)");
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(mx, my, mr * 3.2, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = "#dfe9ff";
+  ctx.beginPath(); ctx.arc(mx, my, mr, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = "rgba(13,16,48,0.55)";
+  ctx.beginPath(); ctx.arc(mx + mr * 0.42, my - mr * 0.3, mr * 0.92, 0, 6.2832); ctx.fill();
+
+  /* two parallax ridge lines */
+  ridge(0.08, H * 0.64, H * 0.20, "#0a0e2a");
+  ridge(0.18, H * 0.74, H * 0.15, "#101540");
+}
+
+function ridge(par, baseY, amp, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, H);
+  const off = S.camX * par;
+  for (let x = 0; x <= W + 12; x += 12) {
+    const wx = (x + off) * 0.0016;
+    const y = baseY - (Math.sin(wx) * 0.6 + Math.sin(wx * 2.3 + 1.7) * 0.28 + Math.sin(wx * 4.7 + 4.1) * 0.12) * amp - Math.sin(S.camX * 0.0004) * 6;
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(W, H);
+  ctx.closePath();
+  ctx.fill();
+}
+
+/* ---------- terrain ---------- */
+function surfacePath(i0, i1) {
+  ctx.beginPath();
+  ctx.moveTo(i0 * DX, groundY(i0 * DX));
+  for (let i = i0 + 1; i <= i1; i++) ctx.lineTo(i * DX, groundY(i * DX));
+}
+
+function bandPath(i0, i1, depth) {
+  ctx.beginPath();
+  ctx.moveTo(i0 * DX, groundY(i0 * DX) + depth);
+  for (let i = i0; i <= i1; i++) ctx.lineTo(i * DX, groundY(i * DX) + depth);
+  for (let i = i1; i >= i0; i--) ctx.lineTo(i * DX, groundY(i * DX) - 2);
+  ctx.closePath();
+}
+
+function drawTerrain(left, right, top, bottom) {
+  const i0 = Math.floor(left / DX), i1 = Math.ceil(right / DX);
+  const yb = bottom + 400;
+
+  /* deep fill */
+  surfacePath(i0, i1);
+  ctx.lineTo(i1 * DX, yb);
+  ctx.lineTo(i0 * DX, yb);
+  ctx.closePath();
+  const dg = ctx.createLinearGradient(0, top, 0, top + (bottom - top) * 1.4);
+  dg.addColorStop(0, "#0a1526");
+  dg.addColorStop(0.55, "#070d1a");
+  dg.addColorStop(1, "#04060d");
+  ctx.fillStyle = dg;
+  ctx.fill();
+
+  /* two subsurface bands */
+  bandPath(i0, i1, 54);
+  ctx.fillStyle = "#0a1e30";
+  ctx.fill();
+  bandPath(i0, i1, 18);
+  ctx.fillStyle = "#123a52";
+  ctx.fill();
+
+  /* neon crust */
+  surfacePath(i0, i1);
+  ctx.strokeStyle = "#3ce7c4";
+  ctx.lineWidth = 2.6 / camScale();
+  ctx.stroke();
+
+  /* tufts and rocks */
+  const sc = camScale();
+  ctx.fillStyle = "rgba(60,231,196,0.35)";
+  for (let i = i0; i <= i1; i += 2) {
+    const hsh = hash1(i * 1.7);
+    if (hsh > 0.34) continue;
+    const x = i * DX, y = groundY(x);
+    const h = (6 + hash1(i * 3.3) * 9) / 1;
+    ctx.beginPath();
+    ctx.moveTo(x - 3.5, y + 1);
+    ctx.lineTo(x, y - h);
+    ctx.lineTo(x + 3.5, y + 1);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+/* ---------- items ---------- */
+function drawItems() {
+  for (const it of items) {
+    if (it.got) continue;
+    if (it.x < S.camX - 1200 || it.x > S.camX + 1200) continue;
+    if (it.type === "coin") {
+      const t = performance.now() * 0.004 + it.ph;
+      const bob = Math.sin(t) * 2.5;
+      const sq = 0.35 + 0.65 * Math.abs(Math.cos(t * 1.6));
+      ctx.save();
+      ctx.translate(it.x, it.y + bob);
+      ctx.scale(sq, 1);
+      ctx.fillStyle = "#ffcf3f";
+      ctx.beginPath(); ctx.arc(0, 0, 11, 0, 6.2832); ctx.fill();
+      ctx.strokeStyle = "#a9741a"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(0, 0, 11, 0, 6.2832); ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,0.5)";
+      ctx.beginPath(); ctx.arc(-3, -3, 3.2, 0, 6.2832); ctx.fill();
+      ctx.restore();
+    } else {
+      const bob = Math.sin(performance.now() * 0.003 + it.ph) * 2;
+      const y = it.y + bob;
+      ctx.fillStyle = "#ff4d5e";
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(it.x - 10, y - 13, 20, 26, 3) : ctx.rect(it.x - 10, y - 13, 20, 26);
+      ctx.fill();
+      ctx.fillStyle = "#ffd0d4";
+      ctx.fillRect(it.x - 4, y - 17, 8, 5);
+      ctx.fillStyle = "rgba(0,0,0,0.28)";
+      ctx.fillRect(it.x - 2, y - 6, 4, 12);
+    }
+  }
+}
+
+/* ---------- car ---------- */
+function drawCar() {
+  const c = car;
+  const ca = Math.cos(c.a), sa = Math.sin(c.a);
+
+  /* contact shadow */
+  const sy = surfaceY(c.x);
+  const gap = Math.max(0, sy - (c.y + CAR.hh + CAR.susRest + CAR.wheelR));
+  const a = Math.max(0, 0.30 - gap * 0.006);
+  if (a > 0.02) {
+    ctx.fillStyle = "rgba(0,0,0," + a.toFixed(2) + ")";
+    ctx.beginPath();
+    ctx.ellipse(c.x, sy + 2, 40, 7, 0, 0, 6.2832);
+    ctx.fill();
+  }
+
+  for (const w of c.wheels) {
+    ctx.save();
+    ctx.translate(w.x, w.y);
+    ctx.rotate(w.spin);
+    ctx.fillStyle = "#0a0b14";
+    ctx.beginPath(); ctx.arc(0, 0, CAR.wheelR, 0, 6.2832); ctx.fill();
+    ctx.strokeStyle = "#2b3350"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, 0, CAR.wheelR - 1.5, 0, 6.2832); ctx.stroke();
+    ctx.fillStyle = "#8fa3c8";
+    ctx.beginPath(); ctx.arc(0, 0, 5.5, 0, 6.2832); ctx.fill();
+    ctx.strokeStyle = "#5b6b8f"; ctx.lineWidth = 2;
+    for (let k = 0; k < 4; k++) {
+      const ang = k * Math.PI / 2;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(ang) * 5, Math.sin(ang) * 5);
+      ctx.lineTo(Math.cos(ang) * (CAR.wheelR - 4), Math.sin(ang) * (CAR.wheelR - 4));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  ctx.rotate(c.a);
+
+  const hw = CAR.hw;
+
+  /* chassis */
+  const bg = ctx.createLinearGradient(0, -24, 0, 11);
+  bg.addColorStop(0, "#a78bff");
+  bg.addColorStop(0.45, "#7c4dff");
+  bg.addColorStop(1, "#3b1d9e");
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.moveTo(-hw, 10);
+  ctx.lineTo(-hw, -12);
+  ctx.lineTo(-18, -22);
+  ctx.lineTo(2, -22);
+  ctx.lineTo(10, -12);
+  ctx.lineTo(hw, -6);
+  ctx.lineTo(hw, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "#d5c9ff";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  /* window */
+  ctx.fillStyle = "#0a1220";
+  ctx.beginPath();
+  ctx.moveTo(-16, -13);
+  ctx.lineTo(-15, -19);
+  ctx.lineTo(0, -19);
+  ctx.lineTo(2, -13);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#5fd8ff";
+  ctx.beginPath();
+  ctx.moveTo(-13.5, -14);
+  ctx.lineTo(-13, -17.5);
+  ctx.lineTo(-1.5, -17.5);
+  ctx.lineTo(-0.5, -14);
+  ctx.closePath();
+  ctx.fill();
+
+  /* roll bar */
+  ctx.strokeStyle = "#c9b8ff";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(-20, -21);
+  ctx.lineTo(-21, -27);
+  ctx.lineTo(1, -27);
+  ctx.lineTo(1, -21);
+  ctx.stroke();
+
+  /* helmet */
+  ctx.fillStyle = "#f4f7ff";
+  ctx.beginPath(); ctx.arc(-9, -29, 6.5, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = "#22d3ee";
+  ctx.beginPath(); ctx.arc(-6.5, -30, 2.8, 0, 6.2832); ctx.fill();
+
+  /* headlight, bumper, trim */
+  ctx.fillStyle = "#ffe9a8";
+  ctx.beginPath(); ctx.arc(hw - 4, -2, 3.2, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = "#2b1a66";
+  ctx.fillRect(hw - 2, 4, 5, 6);
+  ctx.fillStyle = "rgba(255,255,255,0.22)";
+  ctx.fillRect(-hw + 5, 6, hw * 2 - 12, 2.5);
+
+  /* wheel arches */
+  ctx.fillStyle = "rgba(5,8,16,0.55)";
+  for (const w of c.wheels) {
+    ctx.beginPath();
+    ctx.arc(w.lx, 10, CAR.wheelR * 0.72, Math.PI, 0);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* ---------- HUD ---------- */
+function drawHUD() {
+  const m = Math.min(W, H);
+  const pad = Math.max(12, m * 0.032);
+  ctx.save();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.textBaseline = "top";
+
+  const dist = Math.round(S.dist);
+  if (S.phase === "over") { ctx.restore(); return; }
+  ctx.fillStyle = "#eef2ff";
+  ctx.font = "800 " + Math.round(m * 0.085) + "px system-ui,-apple-system,Segoe UI,sans-serif";
+  ctx.textAlign = "left";
+  const topY = pad * 1.15;
+  ctx.fillText(dist + " m", pad, topY);
+
+  ctx.fillStyle = "rgba(200,215,255,0.6)";
+  ctx.font = "600 " + Math.round(m * 0.034) + "px system-ui,-apple-system,Segoe UI,sans-serif";
+  ctx.fillText("BEST " + Math.round(S.best) + " m", pad + 2, topY + m * 0.095);
+
+  /* coins */
+  ctx.textAlign = "right";
+  const coinY = pad * 1.1;
+  ctx.font = "800 " + Math.round(m * 0.062) + "px system-ui,-apple-system,Segoe UI,sans-serif";
+  ctx.fillStyle = "#ffd75e";
+  ctx.fillText(String(S.coins), W - pad, coinY);
+  const cw = ctx.measureText(String(S.coins)).width;
+  ctx.beginPath();
+  ctx.arc(W - pad - cw - m * 0.032, coinY + m * 0.032, m * 0.021, 0, 6.2832);
+  ctx.fill();
+
+  /* fuel */
+  const bw = Math.min(W * 0.34, 190), bh = Math.max(9, m * 0.022);
+  const bx = W - pad - bw, by = coinY + m * 0.085;
+  ctx.fillStyle = "rgba(255,255,255,0.14)";
+  ctx.fillRect(bx, by, bw, bh);
+  const f = S.fuel / FUEL_MAX;
+  ctx.fillStyle = f > 0.5 ? "#3ce7c4" : f > 0.22 ? "#ffc857" : "#ff4d5e";
+  ctx.fillRect(bx, by, bw * f, bh);
+  ctx.strokeStyle = "rgba(255,255,255,0.35)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+
+  /* touch pads */
+  if (S.phase === "run" || S.phase === "ready") {
+    const r = m * 0.085, cy = H - pad - r;
+    padBtn(pad + r * 0.6, cy, r, S.brake, "BRAKE");
+    padBtn(W - pad - r * 0.6, cy, r, S.gas, "GAS");
+  }
+  ctx.restore();
+}
+
+function padBtn(cx, cy, r, active, label) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, 6.2832);
+  ctx.fillStyle = active ? "rgba(124,77,255,0.55)" : "rgba(255,255,255,0.07)";
+  ctx.fill();
+  ctx.strokeStyle = active ? "rgba(200,184,255,0.9)" : "rgba(255,255,255,0.18)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = active ? "#fff" : "rgba(255,255,255,0.45)";
+  ctx.font = "700 " + Math.round(r * 0.32) + "px system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, cx, cy);
+}
+
+/* ---------- overlays ---------- */
+function drawOverlay() {
+  const m = Math.min(W, H);
+  ctx.save();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.textAlign = "center";
+
+  if (S.phase === "ready") {
+    ctx.fillStyle = "rgba(5,6,15,0.45)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#eef2ff";
+    ctx.font = "800 " + Math.round(m * 0.13) + "px system-ui,sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.fillText("RIDGE RUSH", W / 2, H * 0.30);
+    ctx.fillStyle = "#9d8cff";
+    ctx.font = "600 " + Math.round(m * 0.045) + "px system-ui,sans-serif";
+    ctx.fillText("hold the right side to drive", W / 2, H * 0.42);
+    ctx.fillStyle = "rgba(220,230,255,0.55)";
+    ctx.font = "500 " + Math.round(m * 0.036) + "px system-ui,sans-serif";
+    ctx.fillText("left side brakes and reverses", W / 2, H * 0.485);
+    ctx.fillStyle = "#3ce7c4";
+    ctx.font = "700 " + Math.round(m * 0.045) + "px system-ui,sans-serif";
+    ctx.fillText("TAP TO START", W / 2, H * 0.575);
+  }
+
+  if (S.phase === "over") {
+    ctx.fillStyle = "rgba(5,6,15,0.62)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#ff6b7d";
+    ctx.font = "800 " + Math.round(m * 0.075) + "px system-ui,sans-serif";
+    ctx.fillText(S.overReason === "out of fuel" ? "OUT OF FUEL" : "CRASHED", W / 2, H * 0.22);
+    ctx.fillStyle = "#eef2ff";
+    ctx.font = "800 " + Math.round(m * 0.12) + "px system-ui,sans-serif";
+    ctx.fillText(Math.round(S.dist) + " m", W / 2, H * 0.35);
+    ctx.fillStyle = "#ffd75e";
+    ctx.font = "700 " + Math.round(m * 0.05) + "px system-ui,sans-serif";
+    ctx.fillText(S.coins + " coins", W / 2, H * 0.455);
+    ctx.fillStyle = "rgba(200,215,255,0.65)";
+    ctx.font = "600 " + Math.round(m * 0.038) + "px system-ui,sans-serif";
+    ctx.fillText("best " + Math.round(S.best) + " m", W / 2, H * 0.525);
+    ctx.fillStyle = "#3ce7c4";
+    ctx.font = "700 " + Math.round(m * 0.045) + "px system-ui,sans-serif";
+    ctx.fillText("TAP TO RETRY", W / 2, H * 0.615);
+  }
+  ctx.restore();
+}
+
+/* ---------- render ---------- */
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawSky();
+
+  const sc = camScale();
+  const halfW = W / (2 * sc), halfH = H / (2 * sc);
+  let shx = 0, shy = 0;
+  if (S.shake > 0.01) {
+    shx = (Math.random() - 0.5) * 18 * S.shake;
+    shy = (Math.random() - 0.5) * 18 * S.shake;
+  }
+  ctx.save();
+  ctx.translate(W / 2 + shx, H * 0.66 + shy);
+  ctx.scale(sc, sc);
+  ctx.translate(-S.camX, -S.camY);
+
+  drawTerrain(S.camX - halfW - 40, S.camX + halfW + 40, S.camY - halfH, S.camY + halfH);
+  drawItems();
+  drawCar();
+  ctx.restore();
+
+  drawHUD();
+  drawOverlay();
+}
+
+/* ---------- input ---------- */
+const pointers = new Map();
+let keyGas = false, keyBrake = false;
+
+function syncInput() {
+  let g = keyGas, b = keyBrake;
+  for (const s of pointers.values()) {
+    if (s === "gas") g = true; else b = true;
+  }
+  if (S.phase === "run") { S.gas = g; S.brake = b; }
+  else { S.gas = false; S.brake = false; }
+}
+
+let overAt = 0;
+function tapStart() {
+  if (S.phase === "ready") return startRun(), true;
+  if (S.phase === "over" && performance.now() - overAt > 650) return startRun(), true;
+  return false;
+}
+
+cv.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  if (cv.setPointerCapture) { try { cv.setPointerCapture(e.pointerId); } catch (err) {} }
+  tapStart();
+  pointers.set(e.pointerId, e.clientX < W * 0.5 ? "brake" : "gas");
+  syncInput();
+}, { passive: false });
+
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  syncInput();
+}
+cv.addEventListener("pointerup", endPointer);
+cv.addEventListener("pointercancel", endPointer);
+cv.addEventListener("pointerleave", endPointer);
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "arrowright" || k === "d" || k === " ") { keyGas = true; if (S.phase !== "run") tapStart(); }
+  if (k === "arrowleft" || k === "a") { keyBrake = true; if (S.phase !== "run") tapStart(); }
+  if (k === "r") startRun();
+  syncInput();
+  if (k === " " || k.startsWith("arrow")) e.preventDefault();
+});
+window.addEventListener("keyup", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "arrowright" || k === "d" || k === " ") keyGas = false;
+  if (k === "arrowleft" || k === "a") keyBrake = false;
+  syncInput();
+});
+
+/* ---------- main loop ---------- */
+const H_STEP = 1 / 240;
+let lastT = 0, acc = 0, frozen = false;
+
+function frame(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.1) dt = 0.1;
+  if (!frozen) {
+    if (AUTO) autopilot();
+    acc += dt;
+    let n = 0;
+    while (acc >= H_STEP && n < 16) { step(H_STEP); acc -= H_STEP; n++; }
+    if (n >= 16) acc = 0;
+    update(dt);
+    updateCamera(dt);
+    if (S.phase === "over" && !overAt) overAt = performance.now();
+    if (S.phase === "run") overAt = 0;
+  }
+  render();
+  if (Q.get("frames")) {
+    window.__f = (window.__f || 0) + 1;
+    document.title = "FRAMES " + window.__f + " dist " + Math.round(S.dist) + " phase " + S.phase + " gas " + S.gas;
+  }
+  if (DRIVE) setTimeout(() => frame(performance.now()), 16);
+  else requestAnimationFrame(frame);
+}
+
+document.addEventListener("visibilitychange", () => { lastT = 0; acc = 0; });
+
+/* ---------- test harness (only used by ?sim=) ---------- */
+const Q = new URLSearchParams(location.search);
+const SIM = parseFloat(Q.get("sim") || "0");
+const AUTO = Q.get("auto") === "1";
+const NOFUEL = Q.get("fuel") === "off";
+const DRIVE = Q.get("drive") === "1";   // test only: drive frames with a timer
+
+let apStuck = 0, apRev = 0;
+function autopilot() {
+  const c = car;
+  const grounded = c.wheels[0].contact || c.wheels[1].contact;
+  const sp = Math.hypot(c.vx, c.vy);
+  S.gas = true; S.brake = false;
+  if (!grounded && c.a < -0.5) { S.gas = false; S.brake = true; }
+  if (!grounded && c.a > 0.85) { S.gas = true; S.brake = false; }
+  if (grounded && sp < 35) apStuck += H_STEP; else apStuck = 0;
+  if (apStuck > 1.6) { apRev = 1.6; apStuck = 0; }
+  if (apRev > 0) { apRev -= H_STEP; S.gas = false; S.brake = true; }
+}
+
+function runSim(sec) {
+  const n = Math.round(sec / H_STEP);
+  let maxSpeed = 0, air = 0, nanAt = -1, maxPen = 0, wheelHits = 0, chassisHits = 0;
+  let aMin = 9, aMax = -9;
+  let stall = 0, maxStall = 0, stallAt = 0;
+  const trace = [];
+  for (let i = 0; i < n; i++) {
+    if (AUTO) autopilot();
+    step(H_STEP);
+    if (NOFUEL) S.fuel = FUEL_MAX;
+    update(H_STEP);
+    if (NOFUEL) S.fuel = FUEL_MAX;
+    updateCamera(H_STEP);
+    if (!isFinite(car.x) || !isFinite(car.y) || !isFinite(car.a)) { nanAt = i; break; }
+    const sp = Math.hypot(car.vx, car.vy);
+    if (sp > maxSpeed) maxSpeed = sp;
+    if (car.a < aMin) aMin = car.a; if (car.a > aMax) aMax = car.a;
+    if (!car.wheels[0].contact && !car.wheels[1].contact) air += H_STEP;
+    if (car.wheels[0].contact) wheelHits++;
+    const pen = pointPen(car.x, car.y + CAR.hh);
+    if (pen > maxPen) maxPen = pen;
+    if (S.phase === "run" && sp < 25) { stall += H_STEP; if (stall > maxStall) { maxStall = stall; stallAt = Math.round(car.x); } } else stall = 0;
+    if (i % Math.round(10 / H_STEP) === 0) trace.push([+(i * H_STEP).toFixed(0), Math.round(car.x), Math.round(sp), +car.a.toFixed(2), car.wheels[0].contact ? 1 : 0]);
+    if (S.phase !== "run") break;
+  }
+  const stuckInfo = {
+    x: Math.round(car.x), a: +car.a.toFixed(2),
+    slope: +((surfaceY(car.x + 20) - surfaceY(car.x - 20)) / 40).toFixed(2),
+    w0: { c: car.wheels[0].contact, n: Math.round(car.wheels[0].nForce), x: Math.round(car.wheels[0].x), y: Math.round(car.wheels[0].y) },
+    w1: { c: car.wheels[1].contact, n: Math.round(car.wheels[1].nForce), x: Math.round(car.wheels[1].x), y: Math.round(car.wheels[1].y) },
+    belly: +pointPen(car.x, car.y + CAR.hh).toFixed(2),
+    fuel: Math.round(S.fuel)
+  };
+  const d = {
+    simSeconds: sec,
+    stuckInfo,
+    phase: S.phase,
+    reason: S.overReason,
+    dist: +S.dist.toFixed(1),
+    maxSpeed: Math.round(maxSpeed),
+    pitchMin: +aMin.toFixed(2), pitchMax: +aMax.toFixed(2),
+    airSeconds: +air.toFixed(2),
+    maxStall: +maxStall.toFixed(2),
+    coins: S.coins,
+    fuel: Math.round(S.fuel),
+    nanAt,
+    maxChassisPen: +maxPen.toFixed(2),
+    stallAt,
+    trace,
+    x: Math.round(car.x),
+    y: Math.round(car.y),
+    angle: +car.a.toFixed(2)
+  };
+  const el = document.getElementById("diag");
+  el.style.display = "block";
+  el.style.left = "-9999px";
+  el.textContent = JSON.stringify(d, null, 1);
+  document.title = "DIAG " + JSON.stringify(d);
+}
+
+/* ---------- touch self-test ---------- */
+function touchTest() {
+  const log = [];
+  const mk = (type, x, y, id) => {
+    const ev = new PointerEvent(type, { clientX: x, clientY: y, pointerId: id, pointerType: "touch", bubbles: true, cancelable: true });
+    cv.dispatchEvent(ev);
+  };
+  const ok = (name, cond) => log.push(name + ":" + (cond ? "pass" : "FAIL"));
+  S.phase = "ready";
+  mk("pointerdown", W * 0.8, H * 0.8, 11);
+  ok("startRun", S.phase === "run");
+  ok("gasOn", S.gas === true && S.brake === false);
+  mk("pointerdown", W * 0.2, H * 0.8, 12);
+  ok("bothOn", S.gas === true && S.brake === true);
+  mk("pointerup", W * 0.8, H * 0.8, 11);
+  ok("gasOff", S.gas === false && S.brake === true);
+  mk("pointerup", W * 0.2, H * 0.8, 12);
+  ok("allOff", S.gas === false && S.brake === false);
+  const el = document.getElementById("diag");
+  el.style.display = "block"; el.style.left = "-9999px";
+  el.textContent = "TOUCH " + log.join(" ");
+  document.title = "TOUCH " + log.join(" ");
+}
+
+/* ---------- bench / probe ---------- */
+function bench() {
+  const t0 = performance.now();
+  for (let i = 0; i < 200; i++) render();
+  const ms = (performance.now() - t0) / 200;
+  const el = document.getElementById("diag");
+  el.style.display = "block"; el.style.left = "-9999px";
+  el.textContent = "BENCH " + ms.toFixed(2) + " ms/frame";
+  document.title = "BENCH " + ms.toFixed(2);
+}
+
+function probe() {
+  const out = [];
+  const H2 = 1 / 240;
+  for (let i = 0; i < 240 * 4; i++) {
+    S.gas = i > 240 * 0.2;
+    S.brake = false;
+    step(H2);
+    if (i % 60 === 0) out.push([+(i * H2).toFixed(2), Math.round(car.x), Math.round(Math.hypot(car.vx, car.vy)), +car.a.toFixed(2), Math.round(car.wheels[0].spinVel)]);
+  }
+  const el = document.getElementById("diag");
+  el.style.display = "block"; el.style.left = "-9999px";
+  el.textContent = "PROBE " + JSON.stringify(out);
+  document.title = "PROBE " + JSON.stringify(out);
+}
+
+/* ---------- boot ---------- */
+loadBest();
+genX = 200;
+generateItemsTo(2600);
+resetCar(90);
+S.camX = car.x + 60;
+S.camY = car.y - 34;
+
+if (AUTO && SIM === 0) startRun();
+if (Q.get("touchtest")) { touchTest(); frozen = true; }
+if (Q.get("bench")) { bench(); frozen = true; }
+if (Q.get("probe")) { startRun(); probe(); frozen = true; }
+
+if (SIM > 0) {
+  startRun();
+  if (Q.get("kick")) { car.va = parseFloat(Q.get("kick")); car.y -= 60; }
+  if (Q.get("roll")) { car.a = parseFloat(Q.get("roll")); car.y -= 70; resetWheels(); }
+  if (Q.get("fuelleft")) S.fuel = parseFloat(Q.get("fuelleft"));
+  runSim(SIM);
+  frozen = true;
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
