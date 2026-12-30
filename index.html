@@ -20,6 +20,7 @@
 /* ============================================================
    RIDGE RUSH - 2D hill racer. Original art, own physics.
    Divine Studio. Single file, no libraries, offline.
+   v1.1  day 1: sound - engine, coins, fuel, crash, mute
    ============================================================ */
 
 /* ---------- canvas ---------- */
@@ -180,6 +181,168 @@ function generateItemsTo(x) {
       }
     }
   }
+}
+
+/* ============================================================
+   AUDIO - every sound is synthesised at runtime, no audio files.
+   The engine is a pair of sawtooths plus a square sub through a
+   lowpass; pitch follows a 6-gear curve off the road speed.
+   ============================================================ */
+const MUTE_KEY = "ridgerush.mute";
+
+const AUD = {
+  ctx: null, master: null, eng: null, noise: null,
+  muted: false, coinStreak: 0, lastCoin: 0
+};
+
+function loadMute() { try { AUD.muted = localStorage.getItem(MUTE_KEY) === "1"; } catch (e) { AUD.muted = false; } }
+function saveMute() { try { localStorage.setItem(MUTE_KEY, AUD.muted ? "1" : "0"); } catch (e) {} }
+
+function buildEngine(ctx, out) {
+  const g = ctx.createGain(); g.gain.value = 0;
+  const lp = ctx.createBiquadFilter();
+  lp.type = "lowpass"; lp.frequency.value = 420; lp.Q.value = 1.4;
+  const a = ctx.createOscillator(); a.type = "sawtooth"; a.frequency.value = 52;
+  const b = ctx.createOscillator(); b.type = "sawtooth"; b.frequency.value = 53.2;
+  const sub = ctx.createOscillator(); sub.type = "square"; sub.frequency.value = 26;
+  const subG = ctx.createGain(); subG.gain.value = 0.32;
+  a.connect(lp); b.connect(lp); sub.connect(subG); subG.connect(lp);
+  lp.connect(g); g.connect(out);
+  a.start(); b.start(); sub.start();
+  return { g: g, lp: lp, a: a, b: b, sub: sub };
+}
+
+function audioInit() {
+  if (AUD.ctx) {
+    if (!AUD.muted && AUD.ctx.state === "suspended") { try { AUD.ctx.resume(); } catch (e) {} }
+    return;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  let ctx;
+  try { ctx = new AC(); } catch (e) { return; }
+  AUD.ctx = ctx;
+  AUD.master = ctx.createGain();
+  AUD.master.gain.value = AUD.muted ? 0 : 0.85;
+  AUD.master.connect(ctx.destination);
+  AUD.eng = buildEngine(ctx, AUD.master);
+
+  /* one noise buffer, reused by every crash */
+  const n = Math.floor(ctx.sampleRate * 0.7);
+  const buf = ctx.createBuffer(1, n, ctx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+  AUD.noise = buf;
+
+  if (AUD.muted) { try { ctx.suspend(); } catch (e) {} }
+  else if (ctx.state === "suspended") { try { ctx.resume(); } catch (e) {} }
+}
+
+function toggleMute() {
+  AUD.muted = !AUD.muted;
+  saveMute();
+  if (!AUD.ctx) { if (!AUD.muted) audioInit(); return; }
+  const t = AUD.ctx.currentTime;
+  if (AUD.muted) {
+    AUD.master.gain.setTargetAtTime(0, t, 0.02);
+    setTimeout(function () {
+      if (AUD.muted && AUD.ctx) { try { AUD.ctx.suspend(); } catch (e) {} }
+    }, 140);
+  } else {
+    if (AUD.eng) AUD.eng.g.gain.setValueAtTime(0, t);
+    try { AUD.ctx.resume(); } catch (e) {}
+    AUD.master.gain.setTargetAtTime(0.85, t, 0.02);
+  }
+}
+
+/* six gears: revs climb inside each one and drop on the shift */
+const GEAR_EDGE = [0.00, 0.17, 0.34, 0.52, 0.70, 0.88, 1.01];
+function revAt(sp) {
+  for (let i = 0; i < GEAR_EDGE.length - 1; i++) {
+    if (sp < GEAR_EDGE[i + 1]) {
+      const t = (sp - GEAR_EDGE[i]) / (GEAR_EDGE[i + 1] - GEAR_EDGE[i]);
+      return 0.30 + 0.70 * Math.max(0, Math.min(1, t));
+    }
+  }
+  return 1;
+}
+
+function engineUpdate() {
+  const e = AUD.eng;
+  if (!e || !AUD.ctx || AUD.muted) return;
+  const t = AUD.ctx.currentTime;
+  const running = S.phase === "run";
+  const ca = Math.cos(car.a), sa = Math.sin(car.a);
+  const fwd = car.vx * ca + car.vy * sa;
+  const sp = Math.max(0, Math.min(1, Math.abs(fwd) / CAR.vmax));
+  const f0 = 44 + revAt(sp) * 116;
+  e.a.frequency.setTargetAtTime(f0, t, 0.04);
+  e.b.frequency.setTargetAtTime(f0 * 1.012, t, 0.04);
+  e.sub.frequency.setTargetAtTime(f0 * 0.5, t, 0.06);
+  e.lp.frequency.setTargetAtTime(340 + 620 * sp + (S.gas ? 240 : 0), t, 0.07);
+  const vol = running ? 0.052 + 0.030 * sp + (S.gas ? 0.026 : 0) : 0;
+  e.g.gain.setTargetAtTime(vol, t, running ? 0.07 : 0.05);
+}
+
+function sfxCoin() {
+  const ctx = AUD.ctx;
+  if (!ctx || AUD.muted || !AUD.master) return;
+  const now = performance.now();
+  AUD.coinStreak = (now - AUD.lastCoin < 800) ? Math.min(AUD.coinStreak + 1, 14) : 0;
+  AUD.lastCoin = now;
+  const t = ctx.currentTime;
+  const base = 900 * Math.pow(2, AUD.coinStreak / 26);
+  const o = ctx.createOscillator(); o.type = "triangle";
+  const g = ctx.createGain();
+  o.frequency.setValueAtTime(base, t);
+  o.frequency.exponentialRampToValueAtTime(base * 1.5, t + 0.055);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.15, t + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.17);
+  o.connect(g); g.connect(AUD.master);
+  o.start(t); o.stop(t + 0.2);
+}
+
+function sfxFuel() {
+  const ctx = AUD.ctx;
+  if (!ctx || AUD.muted || !AUD.master) return;
+  const t = ctx.currentTime;
+  const notes = [523.25, 783.99];
+  for (let i = 0; i < notes.length; i++) {
+    const st = t + i * 0.085;
+    const o = ctx.createOscillator(); o.type = "triangle";
+    const g = ctx.createGain();
+    o.frequency.setValueAtTime(notes[i], st);
+    g.gain.setValueAtTime(0.0001, st);
+    g.gain.exponentialRampToValueAtTime(0.13, st + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, st + 0.24);
+    o.connect(g); g.connect(AUD.master);
+    o.start(st); o.stop(st + 0.28);
+  }
+}
+
+function sfxCrash() {
+  const ctx = AUD.ctx;
+  if (!ctx || AUD.muted || !AUD.master || !AUD.noise) return;
+  const t = ctx.currentTime;
+  const src = ctx.createBufferSource(); src.buffer = AUD.noise;
+  const lp = ctx.createBiquadFilter(); lp.type = "lowpass";
+  lp.frequency.setValueAtTime(2600, t);
+  lp.frequency.exponentialRampToValueAtTime(180, t + 0.45);
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0.42, t);
+  g.gain.exponentialRampToValueAtTime(0.0008, t + 0.55);
+  src.connect(lp); lp.connect(g); g.connect(AUD.master);
+  src.start(t); src.stop(t + 0.6);
+
+  const o = ctx.createOscillator(); o.type = "sine";
+  const og = ctx.createGain();
+  o.frequency.setValueAtTime(120, t);
+  o.frequency.exponentialRampToValueAtTime(38, t + 0.35);
+  og.gain.setValueAtTime(0.38, t);
+  og.gain.exponentialRampToValueAtTime(0.0008, t + 0.4);
+  o.connect(og); og.connect(AUD.master);
+  o.start(t); o.stop(t + 0.45);
 }
 
 /* ---------- game state ---------- */
@@ -417,6 +580,7 @@ function crash(reason) {
   S.phase = "over";
   S.overReason = reason;
   S.shake = 1;
+  sfxCrash();
   if (S.dist > S.best) { S.best = S.dist; saveBest(); }
 }
 
@@ -440,8 +604,8 @@ function update(dt) {
       const dx = it.x - car.x, dy = it.y - car.y;
       if (dx * dx + dy * dy > 58 * 58) continue;
       it.got = true;
-      if (it.type === "coin") { S.coins++; }
-      else { S.fuel = Math.min(FUEL_MAX, S.fuel + FUEL_CAN); }
+      if (it.type === "coin") { S.coins++; sfxCoin(); }
+      else { S.fuel = Math.min(FUEL_MAX, S.fuel + FUEL_CAN); sfxFuel(); }
     }
     /* drop far-behind items */
     while (items.length && items[0].x < car.x - 4000) items.shift();
@@ -864,6 +1028,62 @@ function drawOverlay() {
   ctx.restore();
 }
 
+/* ---------- mute button ---------- */
+const MUTE_HIT = { x: 0, y: 0, r: 0 };
+
+function drawMuteBtn() {
+  const m = Math.min(W, H);
+  const pad = Math.max(12, m * 0.032);
+  const r = Math.max(15, Math.min(26, m * 0.04));
+  const cx = W / 2, cy = pad * 1.1 + r;
+  MUTE_HIT.x = cx; MUTE_HIT.y = cy; MUTE_HIT.r = r * 1.55;
+
+  ctx.save();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.2832);
+  ctx.fillStyle = AUD.muted ? "rgba(255,77,94,0.16)" : "rgba(255,255,255,0.09)";
+  ctx.fill();
+  ctx.strokeStyle = AUD.muted ? "rgba(255,107,125,0.75)" : "rgba(255,255,255,0.30)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = AUD.muted ? "rgba(255,150,160,0.9)" : "rgba(235,240,255,0.85)";
+  ctx.beginPath();
+  ctx.moveTo(cx - r * 0.46, cy - r * 0.20);
+  ctx.lineTo(cx - r * 0.20, cy - r * 0.20);
+  ctx.lineTo(cx + r * 0.06, cy - r * 0.52);
+  ctx.lineTo(cx + r * 0.06, cy + r * 0.52);
+  ctx.lineTo(cx - r * 0.20, cy + r * 0.20);
+  ctx.lineTo(cx - r * 0.46, cy + r * 0.20);
+  ctx.closePath();
+  ctx.fill();
+
+  if (AUD.muted) {
+    ctx.strokeStyle = "rgba(255,107,125,0.95)";
+    ctx.lineWidth = Math.max(2, r * 0.14);
+    ctx.beginPath();
+    ctx.moveTo(cx + r * 0.26, cy - r * 0.28);
+    ctx.lineTo(cx + r * 0.66, cy + r * 0.28);
+    ctx.moveTo(cx + r * 0.66, cy - r * 0.28);
+    ctx.lineTo(cx + r * 0.26, cy + r * 0.28);
+    ctx.stroke();
+  } else {
+    ctx.strokeStyle = "rgba(235,240,255,0.8)";
+    ctx.lineWidth = Math.max(1.6, r * 0.11);
+    for (let k = 0; k < 2; k++) {
+      ctx.beginPath();
+      ctx.arc(cx + r * 0.10, cy, r * (0.30 + k * 0.20), -0.9, 0.9);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function hitMute(px, py) {
+  const dx = px - MUTE_HIT.x, dy = py - MUTE_HIT.y;
+  return MUTE_HIT.r > 0 && dx * dx + dy * dy <= MUTE_HIT.r * MUTE_HIT.r;
+}
+
 /* ---------- render ---------- */
 function render() {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -888,6 +1108,7 @@ function render() {
 
   drawHUD();
   drawOverlay();
+  drawMuteBtn();
 }
 
 /* ---------- input ---------- */
@@ -912,6 +1133,8 @@ function tapStart() {
 
 cv.addEventListener("pointerdown", (e) => {
   e.preventDefault();
+  audioInit();
+  if (hitMute(e.clientX, e.clientY)) { toggleMute(); return; }
   if (cv.setPointerCapture) { try { cv.setPointerCapture(e.pointerId); } catch (err) {} }
   tapStart();
   pointers.set(e.pointerId, e.clientX < W * 0.5 ? "brake" : "gas");
@@ -929,6 +1152,8 @@ cv.addEventListener("contextmenu", (e) => e.preventDefault());
 
 window.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
+  audioInit();
+  if (k === "m") { toggleMute(); e.preventDefault(); return; }
   if (k === "arrowright" || k === "d" || k === " ") { keyGas = true; if (S.phase !== "run") tapStart(); }
   if (k === "arrowleft" || k === "a") { keyBrake = true; if (S.phase !== "run") tapStart(); }
   if (k === "r") startRun();
@@ -959,6 +1184,7 @@ function frame(now) {
     if (n >= 16) acc = 0;
     update(dt);
     updateCamera(dt);
+    engineUpdate();
     if (S.phase === "over" && !overAt) overAt = performance.now();
     if (S.phase === "run") overAt = 0;
   }
@@ -971,7 +1197,12 @@ function frame(now) {
   else requestAnimationFrame(frame);
 }
 
-document.addEventListener("visibilitychange", () => { lastT = 0; acc = 0; });
+document.addEventListener("visibilitychange", () => {
+  lastT = 0; acc = 0;
+  if (!AUD.ctx) return;
+  if (document.hidden) { try { AUD.ctx.suspend(); } catch (e) {} }
+  else if (!AUD.muted) { try { AUD.ctx.resume(); } catch (e) {} }
+});
 
 /* ---------- test harness (only used by ?sim=) ---------- */
 const Q = new URLSearchParams(location.search);
@@ -1105,6 +1336,7 @@ function probe() {
 
 /* ---------- boot ---------- */
 loadBest();
+loadMute();
 genX = 200;
 generateItemsTo(2600);
 resetCar(90);
