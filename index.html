@@ -20,7 +20,7 @@
 /* ============================================================
    RIDGE RUSH - 2D hill racer. Original art, own physics.
    Divine Studio. Single file, no libraries, offline.
-   v1.1  day 1: sound - engine, coins, fuel, crash, mute
+   v1.2  day 2: the shop - coins saved, six upgrades, prices that scale
    ============================================================ */
 
 /* ---------- canvas ---------- */
@@ -61,6 +61,62 @@ const CAR = {
 };
 
 const FUEL_MAX = 100, FUEL_IDLE = 0.7, FUEL_GAS = 2.2, FUEL_CAN = 46;
+
+/* ---------- upgrades: parts, prices, the saved wallet ---------- */
+const SAVE_KEY = "ridgerush.save";
+
+const PARTS = [
+  { id: "engine", name: "ENGINE",      desc: "more torque",        base: 90,  max: 5, mult: 1.55 },
+  { id: "susp",   name: "SUSPENSION",  desc: "soaks up landings",  base: 80,  max: 5, mult: 1.55 },
+  { id: "tyres",  name: "TYRES",       desc: "grip on the climbs", base: 90,  max: 5, mult: 1.55 },
+  { id: "awd",    name: "4WD",         desc: "front wheel pulls",  base: 260, max: 3, mult: 1.95 },
+  { id: "fuel",   name: "FUEL TANK",   desc: "+22 range",          base: 70,  max: 5, mult: 1.55 },
+  { id: "magnet", name: "COIN MAGNET", desc: "wider coin pickup", base: 110, max: 5, mult: 1.55 }
+];
+const PART_BY_ID = {};
+for (const p of PARTS) PART_BY_ID[p.id] = p;
+
+const WALLET = { coins: 0, up: { engine: 0, susp: 0, tyres: 0, awd: 0, fuel: 0, magnet: 0 } };
+
+function loadSave() {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return;
+    const o = JSON.parse(raw);
+    if (o && isFinite(o.coins)) WALLET.coins = Math.max(0, Math.floor(o.coins));
+    if (o && o.up) for (const k in WALLET.up) {
+      const v = o.up[k];
+      if (isFinite(v)) WALLET.up[k] = Math.max(0, Math.min(PART_BY_ID[k].max, Math.floor(v)));
+    }
+  } catch (e) {}
+}
+function saveSave() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(WALLET)); } catch (e) {} }
+
+function partPrice(p) {
+  return Math.round(p.base * Math.pow(p.mult, WALLET.up[p.id]) / 10) * 10;
+}
+function canBuyAny() {
+  for (const p of PARTS) if (WALLET.up[p.id] < p.max && WALLET.coins >= partPrice(p)) return true;
+  return false;
+}
+
+/* the car as it stands after upgrades; at level 0 it is exactly the plain car */
+const SPEC = {
+  torque: CAR.torque, mu: CAR.mu, roll: 0.35, kSus: CAR.kSus, cSus: CAR.cSus,
+  susMaxComp: CAR.susMaxComp, front: 0, fuelMax: FUEL_MAX, magnet: 58
+};
+function buildSpec() {
+  const u = WALLET.up;
+  SPEC.torque = CAR.torque * (1 + 0.09 * u.engine);
+  SPEC.mu = CAR.mu * (1 + 0.12 * u.tyres);
+  SPEC.roll = 0.35 * (1 - 0.08 * u.tyres);
+  SPEC.kSus = CAR.kSus * (1 - 0.02 * u.susp);
+  SPEC.cSus = CAR.cSus * (1 + 0.20 * u.susp);
+  SPEC.susMaxComp = CAR.susMaxComp + 2.0 * u.susp;
+  SPEC.front = [0, 0.35, 0.7, 1][u.awd] || 0;
+  SPEC.fuelMax = FUEL_MAX + 22 * u.fuel;
+  SPEC.magnet = 58 + 26 * u.magnet;
+}
 
 /* ---------- seeded value noise ---------- */
 function hash1(n) {
@@ -163,6 +219,7 @@ function pointPen(px, py) {
 
 /* ---------- world objects (coins, fuel) ---------- */
 const items = [];        // {x,y,type,got,ph}
+let FUEL_CHANCE = 0.13;  // share of spawn slots that hold a fuel can instead of coins
 let genX = 0;            // how far the item generator has run
 const rnd = (() => { let s = 12345; return () => (s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff; })();
 
@@ -171,7 +228,7 @@ function generateItemsTo(x) {
     const gap = 380 + rnd() * 520;
     genX += gap;
     const gy = surfaceY(genX);
-    if (rnd() < 0.16) {
+    if (rnd() < FUEL_CHANCE) {
       items.push({ x: genX, y: gy - 30, type: "fuel", got: false, ph: rnd() * 6.28 });
     } else {
       const n = 3 + Math.floor(rnd() * 3);
@@ -321,6 +378,39 @@ function sfxFuel() {
   }
 }
 
+function sfxBuy() {
+  const ctx = AUD.ctx;
+  if (!ctx || AUD.muted || !AUD.master) return;
+  const t = ctx.currentTime;
+  const notes = [659.25, 880, 1174.66];
+  for (let i = 0; i < notes.length; i++) {
+    const st = t + i * 0.06;
+    const o = ctx.createOscillator(); o.type = "triangle";
+    const g = ctx.createGain();
+    o.frequency.setValueAtTime(notes[i], st);
+    g.gain.setValueAtTime(0.0001, st);
+    g.gain.exponentialRampToValueAtTime(0.11, st + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, st + 0.2);
+    o.connect(g); g.connect(AUD.master);
+    o.start(st); o.stop(st + 0.24);
+  }
+}
+
+function sfxDeny() {
+  const ctx = AUD.ctx;
+  if (!ctx || AUD.muted || !AUD.master) return;
+  const t = ctx.currentTime;
+  const o = ctx.createOscillator(); o.type = "square";
+  const g = ctx.createGain();
+  o.frequency.setValueAtTime(150, t);
+  o.frequency.exponentialRampToValueAtTime(96, t + 0.16);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.055, t + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+  o.connect(g); g.connect(AUD.master);
+  o.start(t); o.stop(t + 0.22);
+}
+
 function sfxCrash() {
   const ctx = AUD.ctx;
   if (!ctx || AUD.muted || !AUD.master || !AUD.noise) return;
@@ -352,7 +442,8 @@ const S = {
   overReason: "",
   camX: 0, camY: 0, shake: 0,
   gas: false, brake: false,
-  runTime: 0, maxDist: 0, airTime: 0, flips: 0, crashT: 0
+  runTime: 0, maxDist: 0, airTime: 0, flips: 0, crashT: 0,
+  shopFrom: "ready"
 };
 
 const car = {
@@ -395,8 +486,9 @@ function resetWheels() {
 }
 
 function startRun() {
+  buildSpec();
   S.phase = "run";
-  S.dist = 0; S.coins = 0; S.fuel = FUEL_MAX;
+  S.dist = 0; S.coins = 0; S.fuel = SPEC.fuelMax;
   S.overReason = ""; S.runTime = 0; S.maxDist = 0; S.flips = 0;
   S.gas = false; S.brake = false;
   items.length = 0;
@@ -435,10 +527,10 @@ function step(dt) {
     const vX = rvx * xx + rvy * xy;
 
     /* suspension spring */
-    let fS = -CAR.kSus * (s - CAR.susRest) - CAR.cSus * vU;
+    let fS = -SPEC.kSus * (s - CAR.susRest) - SPEC.cSus * vU;
     const comp = CAR.susRest - s;
-    if (comp > CAR.susMaxComp) {
-      fS += CAR.kStop * (comp - CAR.susMaxComp) - CAR.cStop * vU;
+    if (comp > SPEC.susMaxComp) {
+      fS += CAR.kStop * (comp - SPEC.susMaxComp) - CAR.cStop * vU;
     } else if (-comp > CAR.susMaxExt) {
       fS -= CAR.kStop * (-comp - CAR.susMaxExt) + CAR.cStop * vU;
     }
@@ -501,27 +593,28 @@ function step(dt) {
 
     /* --- engine torque on the wheel --- */
     const wSpeed = w.vx * xx + w.vy * xy;
-    if (S.gas && w.drive) {
+    const drv = w.drive ? 1 : SPEC.front;
+    if (S.gas && drv > 0) {
       const fade = Math.max(0, 1 - wSpeed / CAR.vmax);
-      w.spinVel += (CAR.torque * fade / CAR.wheelI) * dt;
+      w.spinVel += (SPEC.torque * drv * fade / CAR.wheelI) * dt;
     }
     if (S.brake) {
       if (wSpeed > 45) {
         const bt = CAR.brakeTorque * dt / CAR.wheelI;
         w.spinVel = w.spinVel > 0 ? Math.max(0, w.spinVel - bt) : Math.min(0, w.spinVel + bt);
-      } else if (w.drive) {
-        w.spinVel -= (CAR.torque * 0.55 / CAR.wheelI) * dt;
+      } else if (drv > 0) {
+        w.spinVel -= (SPEC.torque * drv * 0.55 / CAR.wheelI) * dt;
       }
     }
     /* rolling resistance */
-    w.spinVel -= w.spinVel * 0.35 * dt;
+    w.spinVel -= w.spinVel * SPEC.roll * dt;
 
     /* --- tyre friction from the slip between spin and ground speed --- */
     const R = CAR.wheelR, mw = CAR.wheelM, Iw = CAR.wheelI;
     const vT = w.vx * tx + w.vy * ty;
     const slip = w.spinVel * R - vT;
     let j = slip / (1 / mw + R * R / Iw);
-    const lim = CAR.mu * Math.max(0, w.nForce) * dt;
+    const lim = SPEC.mu * Math.max(0, w.nForce) * dt;
     const clamped = Math.abs(j) > lim;
     if (j > lim) j = lim; else if (j < -lim) j = -lim;
     w.vx += j * tx * invMw;
@@ -581,6 +674,8 @@ function crash(reason) {
   S.overReason = reason;
   S.shake = 1;
   sfxCrash();
+  WALLET.coins += S.coins;
+  saveSave();
   if (S.dist > S.best) { S.best = S.dist; saveBest(); }
 }
 
@@ -601,11 +696,23 @@ function update(dt) {
     generateItemsTo(car.x + 3000);
     for (const it of items) {
       if (it.got) continue;
-      const dx = it.x - car.x, dy = it.y - car.y;
-      if (dx * dx + dy * dy > 58 * 58) continue;
+      let dx = it.x - car.x, dy = it.y - car.y;
+      let d2 = dx * dx + dy * dy;
+      const rad = it.type === "coin" ? SPEC.magnet : 58;
+      /* the magnet drags coins in from further out */
+      if (it.type === "coin" && SPEC.magnet > 60) {
+        const pullR = SPEC.magnet * 1.9;
+        if (d2 < pullR * pullR) {
+          const d = Math.sqrt(d2) || 1;
+          const k = Math.min(1, 1 - d / pullR) * 6 * dt;
+          it.x -= dx * k; it.y -= dy * k;
+          dx = it.x - car.x; dy = it.y - car.y; d2 = dx * dx + dy * dy;
+        }
+      }
+      if (d2 > rad * rad) continue;
       it.got = true;
       if (it.type === "coin") { S.coins++; sfxCoin(); }
-      else { S.fuel = Math.min(FUEL_MAX, S.fuel + FUEL_CAN); sfxFuel(); }
+      else { S.fuel = Math.min(SPEC.fuelMax, S.fuel + SPEC.fuelMax * 0.46); sfxFuel(); }
     }
     /* drop far-behind items */
     while (items.length && items[0].x < car.x - 4000) items.shift();
@@ -922,7 +1029,15 @@ function drawHUD() {
   ctx.textBaseline = "top";
 
   const dist = Math.round(S.dist);
-  if (S.phase === "over") { ctx.restore(); return; }
+  if (S.phase !== "run") {
+    if (S.phase === "ready") {
+      const r = m * 0.085, cy = H - pad - r;
+      padBtn(pad + r * 0.6, cy, r, S.brake, "BRAKE");
+      padBtn(W - pad - r * 0.6, cy, r, S.gas, "GAS");
+    }
+    ctx.restore();
+    return;
+  }
   ctx.fillStyle = "#eef2ff";
   ctx.font = "800 " + Math.round(m * 0.085) + "px system-ui,-apple-system,Segoe UI,sans-serif";
   ctx.textAlign = "left";
@@ -949,7 +1064,7 @@ function drawHUD() {
   const bx = W - pad - bw, by = coinY + m * 0.085;
   ctx.fillStyle = "rgba(255,255,255,0.14)";
   ctx.fillRect(bx, by, bw, bh);
-  const f = S.fuel / FUEL_MAX;
+  const f = S.fuel / SPEC.fuelMax;
   ctx.fillStyle = f > 0.5 ? "#3ce7c4" : f > 0.22 ? "#ffc857" : "#ff4d5e";
   ctx.fillRect(bx, by, bw * f, bh);
   ctx.strokeStyle = "rgba(255,255,255,0.35)";
@@ -957,7 +1072,7 @@ function drawHUD() {
   ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
 
   /* touch pads */
-  if (S.phase === "run" || S.phase === "ready") {
+  {
     const r = m * 0.085, cy = H - pad - r;
     padBtn(pad + r * 0.6, cy, r, S.brake, "BRAKE");
     padBtn(W - pad - r * 0.6, cy, r, S.gas, "GAS");
@@ -1017,15 +1132,205 @@ function drawOverlay() {
     ctx.fillText(Math.round(S.dist) + " m", W / 2, H * 0.35);
     ctx.fillStyle = "#ffd75e";
     ctx.font = "700 " + Math.round(m * 0.05) + "px system-ui,sans-serif";
-    ctx.fillText(S.coins + " coins", W / 2, H * 0.455);
+    ctx.fillText("+" + S.coins + " coins", W / 2, H * 0.45);
+    ctx.fillStyle = "rgba(255,215,94,0.62)";
+    ctx.font = "600 " + Math.round(m * 0.033) + "px system-ui,sans-serif";
+    ctx.fillText("shop total " + WALLET.coins, W / 2, H * 0.502);
     ctx.fillStyle = "rgba(200,215,255,0.65)";
     ctx.font = "600 " + Math.round(m * 0.038) + "px system-ui,sans-serif";
-    ctx.fillText("best " + Math.round(S.best) + " m", W / 2, H * 0.525);
+    ctx.fillText("best " + Math.round(S.best) + " m", W / 2, H * 0.556);
     ctx.fillStyle = "#3ce7c4";
     ctx.font = "700 " + Math.round(m * 0.045) + "px system-ui,sans-serif";
     ctx.fillText("TAP TO RETRY", W / 2, H * 0.615);
   }
   ctx.restore();
+}
+
+/* ============================================================
+   SHOP - coins earned on the road are spent here. Every level
+   feeds SPEC, so the car he drives is the car he paid for.
+   ============================================================ */
+function inRect(x, y, r) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+
+function roundRectPath(x, y, w, h, r) {
+  ctx.beginPath();
+  if (ctx.roundRect) { ctx.roundRect(x, y, w, h, r); return; }
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function shopBtnRect() {
+  const m = Math.min(W, H), pad = Math.max(12, m * 0.032);
+  const h = Math.max(30, m * 0.076);
+  const w = Math.max(88, Math.min(W * 0.38, m * 0.40));
+  return { x: pad, y: pad * 1.02, w: w, h: h };
+}
+
+function shopGeom() {
+  const m = Math.min(W, H), pad = Math.max(12, m * 0.032);
+  const top = pad + m * 0.105;
+  const bottom = H - pad - m * 0.135;
+  const n = PARTS.length;
+  const gap = Math.max(5, m * 0.013);
+  const rowH = Math.max(26, Math.min(m * 0.26, (bottom - top - gap * (n - 1)) / n));
+  const buyW = Math.min(W * 0.32, m * 0.30);
+  const rows = [];
+  for (let i = 0; i < n; i++) {
+    const y = top + i * (rowH + gap);
+    rows.push({
+      x: pad, y: y, w: W - pad * 2, h: rowH,
+      buy: { x: W - pad - buyW, y: y + rowH * 0.17, w: buyW, h: rowH * 0.66 }
+    });
+  }
+  const bw = Math.min(W * 0.44, m * 0.48), bh = Math.max(30, m * 0.072);
+  return { rows: rows, back: { x: (W - bw) / 2, y: H - pad - bh, w: bw, h: bh }, rowH: rowH };
+}
+
+function openShop() {
+  S.shopFrom = S.phase;
+  S.phase = "shop";
+  S.gas = false; S.brake = false;
+  pointers.clear();
+  syncInput();
+}
+
+function buyPart(p) {
+  const lvl = WALLET.up[p.id];
+  if (lvl >= p.max) return;
+  const price = partPrice(p);
+  if (WALLET.coins < price) { sfxDeny(); return; }
+  WALLET.coins -= price;
+  WALLET.up[p.id] = lvl + 1;
+  saveSave();
+  buildSpec();
+  sfxBuy();
+}
+
+function shopTap(x, y) {
+  const g = shopGeom();
+  if (inRect(x, y, g.back)) { S.phase = S.shopFrom === "over" ? "over" : "ready"; return; }
+  for (let i = 0; i < PARTS.length; i++) {
+    if (inRect(x, y, g.rows[i].buy)) { buyPart(PARTS[i]); return; }
+  }
+}
+
+function drawShop() {
+  const m = Math.min(W, H), pad = Math.max(12, m * 0.032);
+  const g = shopGeom();
+
+  ctx.fillStyle = "#07080f";
+  ctx.fillRect(0, 0, W, H);
+  const hg = ctx.createLinearGradient(0, 0, 0, H * 0.6);
+  hg.addColorStop(0, "rgba(124,77,255,0.18)");
+  hg.addColorStop(1, "rgba(124,77,255,0)");
+  ctx.fillStyle = hg;
+  ctx.fillRect(0, 0, W, H * 0.6);
+
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#eef2ff";
+  ctx.font = "800 " + Math.round(m * 0.07) + "px system-ui,-apple-system,Segoe UI,sans-serif";
+  ctx.fillText("SHOP", pad, pad + m * 0.048);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ffd75e";
+  ctx.font = "800 " + Math.round(m * 0.056) + "px system-ui,-apple-system,Segoe UI,sans-serif";
+  const ct = String(WALLET.coins);
+  ctx.fillText(ct, W - pad, pad + m * 0.048);
+  const cw = ctx.measureText(ct).width;
+  ctx.beginPath();
+  ctx.arc(W - pad - cw - m * 0.026, pad + m * 0.048, m * 0.018, 0, 6.2832);
+  ctx.fill();
+
+  for (let i = 0; i < PARTS.length; i++) {
+    const p = PARTS[i], r = g.rows[i];
+    const lvl = WALLET.up[p.id];
+    const price = partPrice(p);
+    const maxed = lvl >= p.max;
+    const afford = !maxed && WALLET.coins >= price;
+    const b = r.buy;
+
+    roundRectPath(r.x, r.y, r.w, r.h, Math.min(14, r.h * 0.28));
+    ctx.fillStyle = "rgba(255,255,255,0.05)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.09)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#e8eeff";
+    ctx.font = "700 " + Math.round(Math.min(r.h * 0.29, m * 0.040)) + "px system-ui,sans-serif";
+    ctx.fillText(p.name, r.x + r.h * 0.28, r.y + r.h * 0.35);
+    ctx.fillStyle = "rgba(190,205,235,0.55)";
+    ctx.font = "500 " + Math.round(Math.min(r.h * 0.21, m * 0.029)) + "px system-ui,sans-serif";
+    ctx.fillText(p.desc, r.x + r.h * 0.28, r.y + r.h * 0.70);
+
+    const pip = Math.max(6, Math.min(r.h * 0.17, m * 0.019));
+    const pgap = pip * 0.45;
+    const pipsW = pip * p.max + pgap * (p.max - 1);
+    const px = b.x - pipsW - r.h * 0.30;
+    const py = r.y + r.h * 0.5 - pip * 0.5;
+    for (let k = 0; k < p.max; k++) {
+      roundRectPath(px + k * (pip + pgap), py, pip, pip, pip * 0.25);
+      ctx.fillStyle = k < lvl ? "#3ce7c4" : "rgba(255,255,255,0.12)";
+      ctx.fill();
+    }
+
+    roundRectPath(b.x, b.y, b.w, b.h, Math.min(10, b.h * 0.3));
+    ctx.fillStyle = maxed ? "rgba(255,255,255,0.05)" : afford ? "rgba(60,231,196,0.18)" : "rgba(255,255,255,0.045)";
+    ctx.fill();
+    ctx.strokeStyle = maxed ? "rgba(255,255,255,0.10)" : afford ? "rgba(60,231,196,0.7)" : "rgba(255,255,255,0.13)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.fillStyle = maxed ? "rgba(200,215,255,0.42)" : afford ? "#9ffff0" : "rgba(200,215,255,0.45)";
+    ctx.font = "700 " + Math.round(Math.min(b.h * 0.46, m * 0.033)) + "px system-ui,sans-serif";
+    ctx.fillText(maxed ? "MAX" : String(price), b.x + b.w / 2, b.y + b.h / 2);
+  }
+
+  const bk = g.back;
+  roundRectPath(bk.x, bk.y, bk.w, bk.h, Math.min(12, bk.h * 0.32));
+  ctx.fillStyle = "rgba(124,77,255,0.22)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(200,184,255,0.55)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = "#e8eeff";
+  ctx.font = "700 " + Math.round(Math.min(bk.h * 0.44, m * 0.036)) + "px system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("BACK", bk.x + bk.w / 2, bk.y + bk.h / 2);
+}
+
+function drawShopPill() {
+  const m = Math.min(W, H);
+  const r = shopBtnRect();
+  const hot = canBuyAny();
+  roundRectPath(r.x, r.y, r.w, r.h, r.h * 0.34);
+  ctx.fillStyle = hot ? "rgba(255,215,94,0.18)" : "rgba(255,255,255,0.07)";
+  ctx.fill();
+  ctx.strokeStyle = hot ? "rgba(255,215,94,0.85)" : "rgba(255,255,255,0.22)";
+  ctx.lineWidth = hot ? 2 : 1.5;
+  ctx.stroke();
+
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillStyle = hot ? "#ffe9a8" : "#e8eeff";
+  ctx.font = "800 " + Math.round(Math.min(r.h * 0.40, m * 0.036)) + "px system-ui,sans-serif";
+  ctx.fillText("SHOP", r.x + r.h * 0.34, r.y + r.h * 0.5);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ffd75e";
+  ctx.font = "700 " + Math.round(Math.min(r.h * 0.38, m * 0.034)) + "px system-ui,sans-serif";
+  const t = String(WALLET.coins);
+  ctx.fillText(t, r.x + r.w - r.h * 0.22, r.y + r.h * 0.5);
+  const tw = ctx.measureText(t).width;
+  ctx.beginPath();
+  ctx.arc(r.x + r.w - r.h * 0.22 - tw - r.h * 0.16, r.y + r.h * 0.5, r.h * 0.11, 0, 6.2832);
+  ctx.fill();
 }
 
 /* ---------- mute button ---------- */
@@ -1086,6 +1391,12 @@ function hitMute(px, py) {
 
 /* ---------- render ---------- */
 function render() {
+  if (S.phase === "shop") {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    drawShop();
+    drawMuteBtn();
+    return;
+  }
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   drawSky();
 
@@ -1108,6 +1419,7 @@ function render() {
 
   drawHUD();
   drawOverlay();
+  if (S.phase === "ready" || S.phase === "over") drawShopPill();
   drawMuteBtn();
 }
 
@@ -1135,6 +1447,8 @@ cv.addEventListener("pointerdown", (e) => {
   e.preventDefault();
   audioInit();
   if (hitMute(e.clientX, e.clientY)) { toggleMute(); return; }
+  if (S.phase === "shop") { shopTap(e.clientX, e.clientY); return; }
+  if ((S.phase === "ready" || S.phase === "over") && inRect(e.clientX, e.clientY, shopBtnRect())) { openShop(); return; }
   if (cv.setPointerCapture) { try { cv.setPointerCapture(e.pointerId); } catch (err) {} }
   tapStart();
   pointers.set(e.pointerId, e.clientX < W * 0.5 ? "brake" : "gas");
@@ -1337,6 +1651,8 @@ function probe() {
 /* ---------- boot ---------- */
 loadBest();
 loadMute();
+loadSave();
+buildSpec();
 genX = 200;
 generateItemsTo(2600);
 resetCar(90);
