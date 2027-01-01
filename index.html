@@ -20,7 +20,7 @@
 /* ============================================================
    RIDGE RUSH - 2D hill racer. Original art, own physics.
    Divine Studio. Single file, no libraries, offline.
-   v1.2  day 2: the shop - coins saved, six upgrades, prices that scale
+   v1.3  day 3: the garage - four vehicles, their own weight, grip and torque
    ============================================================ */
 
 /* ---------- canvas ---------- */
@@ -76,7 +76,7 @@ const PARTS = [
 const PART_BY_ID = {};
 for (const p of PARTS) PART_BY_ID[p.id] = p;
 
-const WALLET = { coins: 0, up: { engine: 0, susp: 0, tyres: 0, awd: 0, fuel: 0, magnet: 0 } };
+const WALLET = { coins: 0, up: { engine: 0, susp: 0, tyres: 0, awd: 0, fuel: 0, magnet: 0 }, car: "runner", owned: ["runner"] };
 
 function loadSave() {
   try {
@@ -88,6 +88,11 @@ function loadSave() {
       const v = o.up[k];
       if (isFinite(v)) WALLET.up[k] = Math.max(0, Math.min(PART_BY_ID[k].max, Math.floor(v)));
     }
+    if (o && Array.isArray(o.owned)) {
+      WALLET.owned = ["runner"];
+      for (const id of o.owned) if (VEH_BY_ID[id] && WALLET.owned.indexOf(id) < 0) WALLET.owned.push(id);
+    }
+    if (o && VEH_BY_ID[o.car] && WALLET.owned.indexOf(o.car) >= 0) WALLET.car = o.car;
   } catch (e) {}
 }
 function saveSave() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(WALLET)); } catch (e) {} }
@@ -116,6 +121,63 @@ function buildSpec() {
   SPEC.front = [0, 0.35, 0.7, 1][u.awd] || 0;
   SPEC.fuelMax = FUEL_MAX + 22 * u.fuel;
   SPEC.magnet = 58 + 26 * u.magnet;
+}
+
+/* ============================================================
+   VEHICLES - each one rewrites the base car, then the upgrades
+   stack on top of it. Level 0 on the Ridge Runner is the car
+   from day 1, untouched.
+   ============================================================ */
+const VEHICLES = [
+  { id: "runner", name: "RIDGE RUNNER", desc: "the one you know", cost: 0, shape: "car",
+    stats: { speed: 3, grip: 3, climb: 3 }, spec: {} },
+  { id: "buggy", name: "DUNE BUGGY", desc: "light, twitchy, quick", cost: 600, shape: "buggy",
+    stats: { speed: 4, grip: 3, climb: 2 },
+    spec: { m: 0.82, invI: 1 / 380, hw: 31, hh: 9, roofX: -6, roofY: -21, susRest: 17,
+            susMaxComp: 12, kSus: 290, cSus: 8, torque: 33500, vmax: 790, mu: 1.70,
+            wheelR: 17, airTorque: 5.6, wb: 24 } },
+  { id: "cat", name: "SNOW CAT", desc: "heavy tracks, climbs walls", cost: 1200, shape: "cat",
+    stats: { speed: 2, grip: 4, climb: 4 },
+    spec: { m: 1.45, invI: 1 / 640, hw: 41, hh: 12, roofX: -10, roofY: -27, susRest: 14,
+            susMaxComp: 12, kSus: 420, cSus: 12, torque: 40000, brakeTorque: 18000,
+            vmax: 560, mu: 2.4, wheelR: 15, airTorque: 3.4, wb: 30 } },
+  { id: "truck", name: "MONSTER TRUCK", desc: "big wheels, big bite", cost: 2000, shape: "truck",
+    stats: { speed: 3, grip: 3, climb: 4 },
+    spec: { m: 1.32, invI: 1 / 600, hw: 37, hh: 13, roofX: -8, roofY: -30, susRest: 20,
+            susMaxComp: 13, kSus: 300, cSus: 10, torque: 38000, vmax: 680, mu: 1.85,
+            wheelR: 24, airTorque: 3.8, wb: 30 } }
+];
+const VEH_BY_ID = {};
+for (const v of VEHICLES) VEH_BY_ID[v.id] = v;
+let VEH = VEHICLES[0];
+
+function applyVehicle(id) {
+  const v = VEH_BY_ID[id] || VEHICLES[0];
+  VEH = v;
+  const s = v.spec;
+  CAR.m = s.m !== undefined ? s.m : 1;
+  CAR.invI = s.invI !== undefined ? s.invI : 1 / 470;
+  CAR.hw = s.hw !== undefined ? s.hw : 34;
+  CAR.hh = s.hh !== undefined ? s.hh : 11;
+  CAR.roofX = s.roofX !== undefined ? s.roofX : -8;
+  CAR.roofY = s.roofY !== undefined ? s.roofY : -25;
+  CAR.susRest = s.susRest !== undefined ? s.susRest : 15;
+  CAR.susMaxComp = s.susMaxComp !== undefined ? s.susMaxComp : 11;
+  CAR.kSus = s.kSus !== undefined ? s.kSus : 330;
+  CAR.cSus = s.cSus !== undefined ? s.cSus : 9;
+  CAR.torque = s.torque !== undefined ? s.torque : 31000;
+  CAR.brakeTorque = s.brakeTorque !== undefined ? s.brakeTorque : 15000;
+  CAR.vmax = s.vmax !== undefined ? s.vmax : 720;
+  CAR.mu = s.mu !== undefined ? s.mu : 1.6;
+  CAR.wheelR = s.wheelR !== undefined ? s.wheelR : 16;
+  CAR.airTorque = s.airTorque !== undefined ? s.airTorque : 4.2;
+  CAR.wheelI = 0.5 * CAR.wheelM * CAR.wheelR * CAR.wheelR;
+  const wb = s.wb !== undefined ? s.wb : 26;
+  car.wheels[0].lx = -wb;
+  car.wheels[1].lx = wb;
+  car.invM = 1 / CAR.m;
+  car.invI = CAR.invI;
+  buildSpec();
 }
 
 /* ---------- seeded value noise ---------- */
@@ -443,7 +505,7 @@ const S = {
   camX: 0, camY: 0, shake: 0,
   gas: false, brake: false,
   runTime: 0, maxDist: 0, airTime: 0, flips: 0, crashT: 0,
-  shopFrom: "ready"
+  shopFrom: "ready", shopTab: "up"
 };
 
 const car = {
@@ -486,7 +548,7 @@ function resetWheels() {
 }
 
 function startRun() {
-  buildSpec();
+  applyVehicle(WALLET.car);
   S.phase = "run";
   S.dist = 0; S.coins = 0; S.fuel = SPEC.fuelMax;
   S.overReason = ""; S.runTime = 0; S.maxDist = 0; S.flips = 0;
@@ -945,10 +1007,18 @@ function drawCar() {
   ctx.save();
   ctx.translate(c.x, c.y);
   ctx.rotate(c.a);
+  const shape = VEH.shape;
+  if (shape === "cat") drawTracks();
+  if (shape === "buggy") bodyBuggy();
+  else if (shape === "truck") bodyTruck();
+  else if (shape === "cat") bodyCat();
+  else bodyCar();
+  ctx.restore();
+}
 
+/* every body draws in the chassis frame, so the physics outline and the art agree */
+function bodyCar() {
   const hw = CAR.hw;
-
-  /* chassis */
   const bg = ctx.createLinearGradient(0, -24, 0, 11);
   bg.addColorStop(0, "#a78bff");
   bg.addColorStop(0.45, "#7c4dff");
@@ -968,7 +1038,6 @@ function drawCar() {
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  /* window */
   ctx.fillStyle = "#0a1220";
   ctx.beginPath();
   ctx.moveTo(-16, -13);
@@ -986,7 +1055,6 @@ function drawCar() {
   ctx.closePath();
   ctx.fill();
 
-  /* roll bar */
   ctx.strokeStyle = "#c9b8ff";
   ctx.lineWidth = 3;
   ctx.beginPath();
@@ -996,13 +1064,11 @@ function drawCar() {
   ctx.lineTo(1, -21);
   ctx.stroke();
 
-  /* helmet */
   ctx.fillStyle = "#f4f7ff";
   ctx.beginPath(); ctx.arc(-9, -29, 6.5, 0, 6.2832); ctx.fill();
   ctx.fillStyle = "#22d3ee";
   ctx.beginPath(); ctx.arc(-6.5, -30, 2.8, 0, 6.2832); ctx.fill();
 
-  /* headlight, bumper, trim */
   ctx.fillStyle = "#ffe9a8";
   ctx.beginPath(); ctx.arc(hw - 4, -2, 3.2, 0, 6.2832); ctx.fill();
   ctx.fillStyle = "#2b1a66";
@@ -1010,14 +1076,212 @@ function drawCar() {
   ctx.fillStyle = "rgba(255,255,255,0.22)";
   ctx.fillRect(-hw + 5, 6, hw * 2 - 12, 2.5);
 
-  /* wheel arches */
   ctx.fillStyle = "rgba(5,8,16,0.55)";
-  for (const w of c.wheels) {
+  for (const w of car.wheels) {
     ctx.beginPath();
     ctx.arc(w.lx, 10, CAR.wheelR * 0.72, Math.PI, 0);
     ctx.fill();
   }
-  ctx.restore();
+}
+
+function bodyBuggy() {
+  const hw = CAR.hw;
+  ctx.fillStyle = "#2a2f3d";
+  ctx.fillRect(-hw + 2, -17, 14, 13);
+  ctx.fillStyle = "#59627a";
+  for (let i = 0; i < 4; i++) ctx.fillRect(-hw + 3 + i * 3, -20, 2, 4);
+  ctx.strokeStyle = "#8b93a6";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(-hw + 6, -17); ctx.lineTo(-hw + 2, -25); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-hw + 11, -17); ctx.lineTo(-hw + 8, -25); ctx.stroke();
+
+  const bg = ctx.createLinearGradient(0, -16, 0, 8);
+  bg.addColorStop(0, "#ffd08a");
+  bg.addColorStop(0.5, "#ff9f2e");
+  bg.addColorStop(1, "#a85c00");
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.moveTo(-hw, 6);
+  ctx.lineTo(-hw + 4, -7);
+  ctx.lineTo(-4, -9);
+  ctx.lineTo(7, -14);
+  ctx.lineTo(hw - 2, -11);
+  ctx.lineTo(hw, 4);
+  ctx.lineTo(hw - 4, 7);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "#ffe6b8";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.strokeStyle = "#cfd6e6";
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.moveTo(-17, -8);
+  ctx.lineTo(-13, CAR.roofY);
+  ctx.lineTo(2, CAR.roofY);
+  ctx.lineTo(5, -10);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(-13, CAR.roofY);
+  ctx.lineTo(-5, -8);
+  ctx.stroke();
+
+  ctx.fillStyle = "#f4f7ff";
+  ctx.beginPath(); ctx.arc(-6, CAR.roofY - 4, 6, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = "#22d3ee";
+  ctx.beginPath(); ctx.arc(-3.6, CAR.roofY - 5, 2.6, 0, 6.2832); ctx.fill();
+
+  ctx.fillStyle = "#ffe9a8";
+  ctx.beginPath(); ctx.arc(hw - 4, -8, 3, 0, 6.2832); ctx.fill();
+
+  ctx.fillStyle = "rgba(5,8,16,0.5)";
+  for (const w of car.wheels) {
+    ctx.beginPath();
+    ctx.arc(w.lx, 7, CAR.wheelR * 0.7, Math.PI, 0);
+    ctx.fill();
+  }
+}
+
+function bodyTruck() {
+  const hw = CAR.hw;
+  const bg = ctx.createLinearGradient(0, -30, 0, 12);
+  bg.addColorStop(0, "#ff9aa6");
+  bg.addColorStop(0.5, "#ff4d5e");
+  bg.addColorStop(1, "#8c1220");
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.moveTo(-hw, 11);
+  ctx.lineTo(-hw, -9);
+  ctx.lineTo(-11, -12);
+  ctx.lineTo(-8, CAR.roofY);
+  ctx.lineTo(9, CAR.roofY);
+  ctx.lineTo(13, -12);
+  ctx.lineTo(hw, -7);
+  ctx.lineTo(hw, 11);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "#ffd6db";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = "#0a1220";
+  ctx.beginPath();
+  ctx.moveTo(-9, -14);
+  ctx.lineTo(-6.5, CAR.roofY + 4);
+  ctx.lineTo(7, CAR.roofY + 4);
+  ctx.lineTo(10, -14);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#5fd8ff";
+  ctx.beginPath();
+  ctx.moveTo(-7, -15);
+  ctx.lineTo(-5, CAR.roofY + 6);
+  ctx.lineTo(5.5, CAR.roofY + 6);
+  ctx.lineTo(8, -15);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#2a0b12";
+  ctx.fillRect(-hw + 4, -6, hw * 2 - 22, 4);
+  ctx.fillStyle = "#ffe9a8";
+  ctx.beginPath(); ctx.arc(hw - 5, -3, 3.4, 0, 6.2832); ctx.fill();
+  ctx.beginPath(); ctx.arc(hw - 13, -3, 2.6, 0, 6.2832); ctx.fill();
+
+  ctx.strokeStyle = "#c3ccdd";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(-hw + 7, CAR.roofY + 3);
+  ctx.lineTo(-hw + 7, CAR.roofY - 3);
+  ctx.stroke();
+  ctx.fillStyle = "#ffcf3f";
+  ctx.beginPath(); ctx.arc(-hw + 7, CAR.roofY - 4, 2.6, 0, 6.2832); ctx.fill();
+
+  ctx.fillStyle = "rgba(5,8,16,0.55)";
+  for (const w of car.wheels) {
+    ctx.beginPath();
+    ctx.arc(w.lx, 11, CAR.wheelR * 0.66, Math.PI, 0);
+    ctx.fill();
+  }
+}
+
+function bodyCat() {
+  const hw = CAR.hw;
+  const bg = ctx.createLinearGradient(0, -28, 0, 10);
+  bg.addColorStop(0, "#b6f2ff");
+  bg.addColorStop(0.5, "#4fd6f0");
+  bg.addColorStop(1, "#14607a");
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.moveTo(-hw, 9);
+  ctx.lineTo(-hw, -8);
+  ctx.lineTo(-14, -11);
+  ctx.lineTo(-11, CAR.roofY);
+  ctx.lineTo(8, CAR.roofY);
+  ctx.lineTo(12, -11);
+  ctx.lineTo(hw - 4, -6);
+  ctx.lineTo(hw, 6);
+  ctx.lineTo(hw, 9);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "#d8f7ff";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = "#0a1220";
+  ctx.beginPath();
+  ctx.moveTo(-12, -13);
+  ctx.lineTo(-9.5, CAR.roofY + 4);
+  ctx.lineTo(6, CAR.roofY + 4);
+  ctx.lineTo(9, -13);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#7ef0ff";
+  ctx.beginPath();
+  ctx.moveTo(-10, -14);
+  ctx.lineTo(-8, CAR.roofY + 6);
+  ctx.lineTo(4.5, CAR.roofY + 6);
+  ctx.lineTo(7, -14);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#9aa7bd";
+  ctx.beginPath();
+  ctx.moveTo(hw - 6, 4);
+  ctx.lineTo(hw + 13, 8);
+  ctx.lineTo(hw + 13, 16);
+  ctx.lineTo(hw - 6, 12);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "#cfd8e6";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.fillStyle = "#ffe9a8";
+  ctx.beginPath(); ctx.arc(hw - 8, -2, 3, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = "#2c3a4d";
+  ctx.fillRect(-hw + 4, -6, 7, 9);
+}
+
+function drawTracks() {
+  const r = CAR.wheelR;
+  const x0 = car.wheels[0].lx - r * 1.05, x1 = car.wheels[1].lx + r * 1.05;
+  const top = -r * 0.92, bot = r * 0.92;
+  roundRectPath(x0, top, x1 - x0, bot - top, r * 0.75);
+  ctx.fillStyle = "#161c28";
+  ctx.fill();
+  ctx.strokeStyle = "#3b465c";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(140,160,195,0.45)";
+  ctx.lineWidth = 2;
+  const span = x1 - x0;
+  const spin = car.wheels[0].spin * 6;
+  for (let i = 0; i < 14; i++) {
+    const x = x0 + (((i * 29 + spin) % span) + span) % span;
+    ctx.beginPath(); ctx.moveTo(x, top + 2); ctx.lineTo(x, top + 8); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, bot - 8); ctx.lineTo(x, bot - 2); ctx.stroke();
+  }
 }
 
 /* ---------- HUD ---------- */
@@ -1170,13 +1434,12 @@ function shopBtnRect() {
   return { x: pad, y: pad * 1.02, w: w, h: h };
 }
 
-function shopGeom() {
+function listGeom(n) {
   const m = Math.min(W, H), pad = Math.max(12, m * 0.032);
-  const top = pad + m * 0.105;
+  const top = pad + m * 0.185;
   const bottom = H - pad - m * 0.135;
-  const n = PARTS.length;
   const gap = Math.max(5, m * 0.013);
-  const rowH = Math.max(26, Math.min(m * 0.26, (bottom - top - gap * (n - 1)) / n));
+  const rowH = Math.max(24, Math.min(m * 0.34, (bottom - top - gap * (n - 1)) / n));
   const buyW = Math.min(W * 0.32, m * 0.30);
   const rows = [];
   for (let i = 0; i < n; i++) {
@@ -1186,9 +1449,17 @@ function shopGeom() {
       buy: { x: W - pad - buyW, y: y + rowH * 0.17, w: buyW, h: rowH * 0.66 }
     });
   }
+  const tw = (W - pad * 2 - m * 0.02) / 2, th = Math.max(24, m * 0.058);
+  const ty = pad + m * 0.096;
+  const tabs = [
+    { x: pad, y: ty, w: tw, h: th },
+    { x: pad + tw + m * 0.02, y: ty, w: tw, h: th }
+  ];
   const bw = Math.min(W * 0.44, m * 0.48), bh = Math.max(30, m * 0.072);
-  return { rows: rows, back: { x: (W - bw) / 2, y: H - pad - bh, w: bw, h: bh }, rowH: rowH };
+  return { rows: rows, tabs: tabs, back: { x: (W - bw) / 2, y: H - pad - bh, w: bw, h: bh }, rowH: rowH };
 }
+
+function tabCount() { return S.shopTab === "garage" ? VEHICLES.length : PARTS.length; }
 
 function openShop() {
   S.shopFrom = S.phase;
@@ -1210,22 +1481,46 @@ function buyPart(p) {
   sfxBuy();
 }
 
+function vehicleTap(v) {
+  if (WALLET.owned.indexOf(v.id) < 0) {
+    if (WALLET.coins < v.cost) { sfxDeny(); return; }
+    WALLET.coins -= v.cost;
+    WALLET.owned.push(v.id);
+    WALLET.car = v.id;
+    saveSave();
+    applyVehicle(v.id);
+    sfxBuy();
+    return;
+  }
+  if (WALLET.car !== v.id) {
+    WALLET.car = v.id;
+    saveSave();
+    applyVehicle(v.id);
+    sfxBuy();
+  }
+}
+
 function shopTap(x, y) {
-  const g = shopGeom();
+  const g = listGeom(tabCount());
   if (inRect(x, y, g.back)) { S.phase = S.shopFrom === "over" ? "over" : "ready"; return; }
-  for (let i = 0; i < PARTS.length; i++) {
-    if (inRect(x, y, g.rows[i].buy)) { buyPart(PARTS[i]); return; }
+  if (inRect(x, y, g.tabs[0])) { S.shopTab = "up"; return; }
+  if (inRect(x, y, g.tabs[1])) { S.shopTab = "garage"; return; }
+  for (let i = 0; i < g.rows.length; i++) {
+    if (!inRect(x, y, g.rows[i].buy)) continue;
+    if (S.shopTab === "garage") vehicleTap(VEHICLES[i]); else buyPart(PARTS[i]);
+    return;
   }
 }
 
 function drawShop() {
   const m = Math.min(W, H), pad = Math.max(12, m * 0.032);
-  const g = shopGeom();
+  const garage = S.shopTab === "garage";
+  const g = listGeom(tabCount());
 
   ctx.fillStyle = "#07080f";
   ctx.fillRect(0, 0, W, H);
   const hg = ctx.createLinearGradient(0, 0, 0, H * 0.6);
-  hg.addColorStop(0, "rgba(124,77,255,0.18)");
+  hg.addColorStop(0, garage ? "rgba(60,231,196,0.16)" : "rgba(124,77,255,0.18)");
   hg.addColorStop(1, "rgba(124,77,255,0)");
   ctx.fillStyle = hg;
   ctx.fillRect(0, 0, W, H * 0.6);
@@ -1234,7 +1529,7 @@ function drawShop() {
   ctx.textAlign = "left";
   ctx.fillStyle = "#eef2ff";
   ctx.font = "800 " + Math.round(m * 0.07) + "px system-ui,-apple-system,Segoe UI,sans-serif";
-  ctx.fillText("SHOP", pad, pad + m * 0.048);
+  ctx.fillText(garage ? "GARAGE" : "SHOP", pad, pad + m * 0.048);
 
   ctx.textAlign = "right";
   ctx.fillStyle = "#ffd75e";
@@ -1246,6 +1541,47 @@ function drawShop() {
   ctx.arc(W - pad - cw - m * 0.026, pad + m * 0.048, m * 0.018, 0, 6.2832);
   ctx.fill();
 
+  const labels = ["UPGRADES", "GARAGE"];
+  for (let i = 0; i < 2; i++) {
+    const t = g.tabs[i];
+    const on = (i === 1) === garage;
+    roundRectPath(t.x, t.y, t.w, t.h, Math.min(10, t.h * 0.34));
+    ctx.fillStyle = on ? "rgba(255,255,255,0.13)" : "rgba(255,255,255,0.04)";
+    ctx.fill();
+    ctx.strokeStyle = on ? "rgba(200,184,255,0.6)" : "rgba(255,255,255,0.10)";
+    ctx.lineWidth = on ? 2 : 1;
+    ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.fillStyle = on ? "#eef2ff" : "rgba(200,215,255,0.5)";
+    ctx.font = "700 " + Math.round(Math.min(t.h * 0.44, m * 0.030)) + "px system-ui,sans-serif";
+    ctx.fillText(labels[i], t.x + t.w / 2, t.y + t.h / 2);
+  }
+
+  if (garage) drawGarageRows(g, m); else drawUpgradeRows(g, m);
+
+  const bk = g.back;
+  roundRectPath(bk.x, bk.y, bk.w, bk.h, Math.min(12, bk.h * 0.32));
+  ctx.fillStyle = "rgba(124,77,255,0.22)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(200,184,255,0.55)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = "#e8eeff";
+  ctx.font = "700 " + Math.round(Math.min(bk.h * 0.44, m * 0.036)) + "px system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("BACK", bk.x + bk.w / 2, bk.y + bk.h / 2);
+}
+
+function rowFrame(r, accent) {
+  roundRectPath(r.x, r.y, r.w, r.h, Math.min(14, r.h * 0.24));
+  ctx.fillStyle = accent ? "rgba(60,231,196,0.10)" : "rgba(255,255,255,0.05)";
+  ctx.fill();
+  ctx.strokeStyle = accent ? "rgba(60,231,196,0.5)" : "rgba(255,255,255,0.09)";
+  ctx.lineWidth = accent ? 2 : 1;
+  ctx.stroke();
+}
+
+function drawUpgradeRows(g, m) {
   for (let i = 0; i < PARTS.length; i++) {
     const p = PARTS[i], r = g.rows[i];
     const lvl = WALLET.up[p.id];
@@ -1254,12 +1590,7 @@ function drawShop() {
     const afford = !maxed && WALLET.coins >= price;
     const b = r.buy;
 
-    roundRectPath(r.x, r.y, r.w, r.h, Math.min(14, r.h * 0.28));
-    ctx.fillStyle = "rgba(255,255,255,0.05)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.09)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    rowFrame(r, false);
 
     ctx.textAlign = "left";
     ctx.fillStyle = "#e8eeff";
@@ -1291,18 +1622,56 @@ function drawShop() {
     ctx.font = "700 " + Math.round(Math.min(b.h * 0.46, m * 0.033)) + "px system-ui,sans-serif";
     ctx.fillText(maxed ? "MAX" : String(price), b.x + b.w / 2, b.y + b.h / 2);
   }
+}
 
-  const bk = g.back;
-  roundRectPath(bk.x, bk.y, bk.w, bk.h, Math.min(12, bk.h * 0.32));
-  ctx.fillStyle = "rgba(124,77,255,0.22)";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(200,184,255,0.55)";
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-  ctx.fillStyle = "#e8eeff";
-  ctx.font = "700 " + Math.round(Math.min(bk.h * 0.44, m * 0.036)) + "px system-ui,sans-serif";
-  ctx.textAlign = "center";
-  ctx.fillText("BACK", bk.x + bk.w / 2, bk.y + bk.h / 2);
+function drawGarageRows(g, m) {
+  const labels = ["SPD", "GRP", "CLB"];
+  for (let i = 0; i < VEHICLES.length; i++) {
+    const v = VEHICLES[i], r = g.rows[i], b = r.buy;
+    const owned = WALLET.owned.indexOf(v.id) >= 0;
+    const inUse = WALLET.car === v.id;
+    const afford = !owned && WALLET.coins >= v.cost;
+
+    rowFrame(r, inUse);
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = owned ? "#e8eeff" : "rgba(232,238,255,0.6)";
+    ctx.font = "700 " + Math.round(Math.min(r.h * 0.17, m * 0.040)) + "px system-ui,sans-serif";
+    ctx.fillText(v.name, r.x + r.h * 0.22, r.y + r.h * 0.26);
+    ctx.fillStyle = "rgba(190,205,235,0.5)";
+    ctx.font = "500 " + Math.round(Math.min(r.h * 0.125, m * 0.028)) + "px system-ui,sans-serif";
+    ctx.fillText(v.desc, r.x + r.h * 0.22, r.y + r.h * 0.46);
+
+    const vals = [v.stats.speed, v.stats.grip, v.stats.climb];
+    const pip = Math.max(5, Math.min(r.h * 0.072, m * 0.014));
+    const pg = pip * 0.4;
+    const gy = r.y + r.h * 0.74;
+    ctx.font = "700 " + Math.round(Math.min(r.h * 0.095, m * 0.023)) + "px system-ui,sans-serif";
+    let cx = r.x + r.h * 0.22;
+    for (let k = 0; k < 3; k++) {
+      ctx.textAlign = "left";
+      ctx.fillStyle = "rgba(190,205,235,0.42)";
+      ctx.fillText(labels[k], cx, gy);
+      cx += ctx.measureText(labels[k]).width + pip * 0.7;
+      for (let j = 0; j < 4; j++) {
+        roundRectPath(cx + j * (pip + pg), gy - pip * 0.5, pip, pip, pip * 0.25);
+        ctx.fillStyle = j < vals[k] ? (owned ? "#3ce7c4" : "rgba(120,140,175,0.6)") : "rgba(255,255,255,0.11)";
+        ctx.fill();
+      }
+      cx += 4 * (pip + pg) + pip * 1.4;
+    }
+
+    roundRectPath(b.x, b.y, b.w, b.h, Math.min(10, b.h * 0.3));
+    ctx.fillStyle = inUse ? "rgba(60,231,196,0.22)" : afford ? "rgba(60,231,196,0.18)" : owned ? "rgba(255,255,255,0.07)" : "rgba(255,255,255,0.045)";
+    ctx.fill();
+    ctx.strokeStyle = inUse ? "rgba(60,231,196,0.85)" : afford ? "rgba(60,231,196,0.7)" : owned ? "rgba(200,215,255,0.35)" : "rgba(255,255,255,0.13)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.fillStyle = inUse ? "#9ffff0" : afford ? "#9ffff0" : owned ? "#dbe6ff" : "rgba(200,215,255,0.45)";
+    ctx.font = "700 " + Math.round(Math.min(b.h * 0.40, m * 0.030)) + "px system-ui,sans-serif";
+    ctx.fillText(inUse ? "IN USE" : owned ? "SELECT" : String(v.cost), b.x + b.w / 2, b.y + b.h / 2);
+  }
 }
 
 function drawShopPill() {
@@ -1652,7 +2021,7 @@ function probe() {
 loadBest();
 loadMute();
 loadSave();
-buildSpec();
+applyVehicle(WALLET.car);
 genX = 200;
 generateItemsTo(2600);
 resetCar(90);
