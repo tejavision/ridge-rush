@@ -20,7 +20,7 @@
 /* ============================================================
    RIDGE RUSH - 2D hill racer. Original art, own physics.
    Divine Studio. Single file, no libraries, offline.
-   v1.3  day 3: the garage - four vehicles, their own weight, grip and torque
+   v1.4  day 4: stages - four places, each with its own hills and its own sky
    ============================================================ */
 
 /* ---------- canvas ---------- */
@@ -76,7 +76,8 @@ const PARTS = [
 const PART_BY_ID = {};
 for (const p of PARTS) PART_BY_ID[p.id] = p;
 
-const WALLET = { coins: 0, up: { engine: 0, susp: 0, tyres: 0, awd: 0, fuel: 0, magnet: 0 }, car: "runner", owned: ["runner"] };
+const WALLET = { coins: 0, up: { engine: 0, susp: 0, tyres: 0, awd: 0, fuel: 0, magnet: 0 },
+  car: "runner", owned: ["runner"], stage: "ridge", stages: ["ridge"] };
 
 function loadSave() {
   try {
@@ -93,6 +94,11 @@ function loadSave() {
       for (const id of o.owned) if (VEH_BY_ID[id] && WALLET.owned.indexOf(id) < 0) WALLET.owned.push(id);
     }
     if (o && VEH_BY_ID[o.car] && WALLET.owned.indexOf(o.car) >= 0) WALLET.car = o.car;
+    if (o && Array.isArray(o.stages)) {
+      WALLET.stages = ["ridge"];
+      for (const id of o.stages) if (STAGE_BY_ID[id] && WALLET.stages.indexOf(id) < 0) WALLET.stages.push(id);
+    }
+    if (o && STAGE_BY_ID[o.stage] && WALLET.stages.indexOf(o.stage) >= 0) WALLET.stage = o.stage;
   } catch (e) {}
 }
 function saveSave() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(WALLET)); } catch (e) {} }
@@ -180,6 +186,53 @@ function applyVehicle(id) {
   buildSpec();
 }
 
+/* ============================================================
+   STAGES - each one changes the terrain shape and the whole look.
+   amp/freq shape the hills, up/down are the slope limits, and the
+   colour set drives the sky, the ridges and the ground.
+   ============================================================ */
+const STAGES = [
+  { id: "ridge", name: "NIGHT RIDGE", desc: "the purple ridge", cost: 0,
+    amp: 1, freq: 1, up: 0.62, down: 0.92, stars: true, style: "hills",
+    sky: ["#05060f", "#0d1030", "#1a1140", "#2a1450"],
+    glow: ["rgba(124,77,255,0)", "rgba(124,77,255,0.20)", "rgba(60,231,196,0.10)"],
+    ridge1: "#0a0e2a", ridge2: "#101540",
+    ground: ["#0a1526", "#070d1a", "#04060d"], band1: "#0a1e30", band2: "#123a52",
+    crust: "#3ce7c4", tuft: "rgba(60,231,196,0.35)",
+    orb: { c: "#dfe9ff", g: "rgba(150,200,255,0.22)", crescent: true } },
+  { id: "dune", name: "DUNE SEA", desc: "long rolling sand", cost: 400,
+    amp: 0.85, freq: 0.5, up: 0.42, down: 0.75, stars: false, style: "hills",
+    sky: ["#120a08", "#2a1410", "#4a2416", "#7a3f22"],
+    glow: ["rgba(255,150,60,0)", "rgba(255,150,60,0.18)", "rgba(255,210,120,0.10)"],
+    ridge1: "#2a1710", ridge2: "#3d2418",
+    ground: ["#241410", "#1a0e0a", "#100705"], band1: "#33200f", band2: "#4a2f16",
+    crust: "#ffb347", tuft: "rgba(255,179,71,0.28)",
+    orb: { c: "#ffd9a0", g: "rgba(255,190,110,0.22)", crescent: false } },
+  { id: "frost", name: "FROST PASS", desc: "steep and sharp", cost: 900,
+    amp: 1.12, freq: 1.3, up: 0.58, down: 0.95, stars: true, style: "hills",
+    sky: ["#060a14", "#0d1a2e", "#16324a", "#2a5570"],
+    glow: ["rgba(150,220,255,0)", "rgba(150,220,255,0.18)", "rgba(200,240,255,0.10)"],
+    ridge1: "#0a1420", ridge2: "#102436",
+    ground: ["#0e1a24", "#0a1219", "#050a0f"], band1: "#142430", band2: "#1f3d4f",
+    crust: "#9fe8ff", tuft: "rgba(200,240,255,0.45)",
+    orb: { c: "#e8f6ff", g: "rgba(190,230,255,0.24)", crescent: false } },
+  { id: "city", name: "CITY EDGE", desc: "outskirts at dusk", cost: 1600,
+    amp: 0.66, freq: 1.7, up: 0.50, down: 0.85, stars: true, style: "city",
+    sky: ["#0a0612", "#1a0e28", "#2a1240", "#3a1a4a"],
+    glow: ["rgba(255,90,160,0)", "rgba(255,90,160,0.16)", "rgba(120,180,255,0.10)"],
+    ridge1: "#241640", ridge2: "#301c52",
+    ground: ["#101018", "#0a0a10", "#050508"], band1: "#1a1a24", band2: "#2a2a38",
+    crust: "#ff4d8d", tuft: "rgba(255,120,170,0.30)",
+    orb: { c: "#dfe9ff", g: "rgba(180,160,255,0.20)", crescent: true } }
+];
+const STAGE_BY_ID = {};
+for (const st of STAGES) STAGE_BY_ID[st.id] = st;
+let STAGE = STAGES[0];
+
+function applyStage(id) {
+  STAGE = STAGE_BY_ID[id] || STAGES[0];
+}
+
 /* ---------- seeded value noise ---------- */
 function hash1(n) {
   const s = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
@@ -197,20 +250,21 @@ const terrY = new Map();
 let fillMax = -600;
 
 function hillHeight(x) {
-  // returns height above the baseline (positive = up)
+  // returns height above the baseline (positive = up); the stage scales it
   const prog = Math.min(1, Math.max(0, x) / 24000);
   const grow = 0.78 + 0.62 * prog;
+  const f = STAGE.freq;
   let h = 0;
-  h += 216 * vnoise(x * 0.00050 + 11.3);
-  h += 135 * vnoise(x * 0.00130 + 3.7);
-  h += 62  * vnoise(x * 0.00400 + 21.1);
-  h += 24  * vnoise(x * 0.01050 + 5.5);
-  h += 11  * vnoise(x * 0.02400 + 9.2);
+  h += 216 * vnoise(x * 0.00050 * f + 11.3);
+  h += 135 * vnoise(x * 0.00130 * f + 3.7);
+  h += 62  * vnoise(x * 0.00400 * f + 21.1);
+  h += 24  * vnoise(x * 0.01050 * f + 5.5);
+  h += 11  * vnoise(x * 0.02400 * f + 9.2);
   h -= 224;                    // centre around zero
-  return h * grow;
+  return h * grow * STAGE.amp;
 }
 
-const MAX_UP = 0.62, MAX_DOWN = 0.92;   // slope limits (dy/dx) so nothing is a wall
+const MAX_UP = 0.62, MAX_DOWN = 0.92;   // default slope limits; the stage overrides them
 
 function groundY(x) {
   // world y of the terrain surface (y grows downward); generated left to right,
@@ -221,8 +275,8 @@ function groundY(x) {
       let y = -hillHeight(k * DX);
       const prev = terrY.get(k - 1);
       if (prev !== undefined) {
-        if (prev - y > DX * MAX_UP) y = prev - DX * MAX_UP;
-        else if (y - prev > DX * MAX_DOWN) y = prev + DX * MAX_DOWN;
+        if (prev - y > DX * STAGE.up) y = prev - DX * STAGE.up;
+        else if (y - prev > DX * STAGE.down) y = prev + DX * STAGE.down;
       }
       terrY.set(k, y);
     }
@@ -548,7 +602,9 @@ function resetWheels() {
 }
 
 function startRun() {
+  applyStage(WALLET.stage);
   applyVehicle(WALLET.car);
+  terrY.clear(); fillMax = -600;
   S.phase = "run";
   S.dist = 0; S.coins = 0; S.fuel = SPEC.fuelMax;
   S.overReason = ""; S.runTime = 0; S.maxDist = 0; S.flips = 0;
@@ -813,62 +869,99 @@ const stars = [];
 })();
 
 function drawSky() {
+  const st = STAGE;
   const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, "#05060f");
-  g.addColorStop(0.45, "#0d1030");
-  g.addColorStop(0.75, "#1a1140");
-  g.addColorStop(1, "#2a1450");
+  g.addColorStop(0, st.sky[0]);
+  g.addColorStop(0.45, st.sky[1]);
+  g.addColorStop(0.75, st.sky[2]);
+  g.addColorStop(1, st.sky[3]);
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, W, H);
 
   /* horizon glow */
   const hg = ctx.createLinearGradient(0, H * 0.42, 0, H * 0.85);
-  hg.addColorStop(0, "rgba(124,77,255,0)");
-  hg.addColorStop(0.65, "rgba(124,77,255,0.20)");
-  hg.addColorStop(1, "rgba(60,231,196,0.10)");
+  hg.addColorStop(0, st.glow[0]);
+  hg.addColorStop(0.65, st.glow[1]);
+  hg.addColorStop(1, st.glow[2]);
   ctx.fillStyle = hg;
   ctx.fillRect(0, H * 0.42, W, H * 0.45);
 
   /* stars, faint parallax */
-  ctx.fillStyle = "#cfe4ff";
-  for (const s of stars) {
-    const sx = (s.x * W - S.camX * s.p) % W;
-    const x = sx < 0 ? sx + W : sx;
-    ctx.globalAlpha = 0.25 + s.r * 0.35;
-    ctx.fillRect(x, s.y * H * 0.55, s.r, s.r);
+  if (st.stars) {
+    ctx.fillStyle = "#cfe4ff";
+    for (const s of stars) {
+      const sx = (s.x * W - S.camX * s.p) % W;
+      const x = sx < 0 ? sx + W : sx;
+      ctx.globalAlpha = 0.25 + s.r * 0.35;
+      ctx.fillRect(x, s.y * H * 0.55, s.r, s.r);
+    }
+    ctx.globalAlpha = 1;
   }
-  ctx.globalAlpha = 1;
 
-  /* moon */
+  /* moon or sun */
   const mx = W * 0.8, my = H * 0.2, mr = Math.min(W, H) * 0.075;
   const mg = ctx.createRadialGradient(mx, my, mr * 0.2, mx, my, mr * 3.2);
-  mg.addColorStop(0, "rgba(150,200,255,0.22)");
+  mg.addColorStop(0, st.orb.g);
   mg.addColorStop(1, "rgba(150,200,255,0)");
   ctx.fillStyle = mg;
   ctx.beginPath(); ctx.arc(mx, my, mr * 3.2, 0, 6.2832); ctx.fill();
-  ctx.fillStyle = "#dfe9ff";
+  ctx.fillStyle = st.orb.c;
   ctx.beginPath(); ctx.arc(mx, my, mr, 0, 6.2832); ctx.fill();
-  ctx.fillStyle = "rgba(13,16,48,0.55)";
-  ctx.beginPath(); ctx.arc(mx + mr * 0.42, my - mr * 0.3, mr * 0.92, 0, 6.2832); ctx.fill();
+  if (st.orb.crescent) {
+    ctx.fillStyle = st.sky[1];
+    ctx.beginPath(); ctx.arc(mx + mr * 0.42, my - mr * 0.3, mr * 0.92, 0, 6.2832); ctx.fill();
+  }
 
-  /* two parallax ridge lines */
-  ridge(0.08, H * 0.64, H * 0.20, "#0a0e2a");
-  ridge(0.18, H * 0.74, H * 0.15, "#101540");
+  /* two parallax layers: hills, or a skyline for the city */
+  ridge(0.08, H * 0.64, H * 0.20, st.ridge1, st.style);
+  ridge(0.18, H * 0.74, H * 0.15, st.ridge2, st.style);
 }
 
-function ridge(par, baseY, amp, color) {
+function ridge(par, baseY, amp, color, style) {
   ctx.fillStyle = color;
   ctx.beginPath();
   ctx.moveTo(0, H);
   const off = S.camX * par;
-  for (let x = 0; x <= W + 12; x += 12) {
-    const wx = (x + off) * 0.0016;
-    const y = baseY - (Math.sin(wx) * 0.6 + Math.sin(wx * 2.3 + 1.7) * 0.28 + Math.sin(wx * 4.7 + 4.1) * 0.12) * amp - Math.sin(S.camX * 0.0004) * 6;
-    ctx.lineTo(x, y);
+  const blocks = [];
+  if (style === "city") {
+    let x = 0;
+    let i = Math.floor(off / 70);
+    while (x <= W + 12) {
+      const seed = hash1(i * 7.3);
+      const w = 34 + seed * 46;
+      const hh2 = (0.30 + hash1(i * 3.1 + 2) * 0.70) * amp;
+      ctx.lineTo(x, baseY - hh2);
+      ctx.lineTo(x + w, baseY - hh2);
+      blocks.push({ x: x, w: w, top: baseY - hh2, seed: i });
+      x += w + 8 + seed * 14;
+      i++;
+    }
+    ctx.lineTo(W + 12, baseY);
+  } else {
+    for (let x = 0; x <= W + 12; x += 12) {
+      const wx = (x + off) * 0.0016;
+      const y = baseY - (Math.sin(wx) * 0.6 + Math.sin(wx * 2.3 + 1.7) * 0.28 + Math.sin(wx * 4.7 + 4.1) * 0.12) * amp - Math.sin(S.camX * 0.0004) * 6;
+      ctx.lineTo(x, y);
+    }
   }
   ctx.lineTo(W, H);
   ctx.closePath();
   ctx.fill();
+
+  /* lit windows so the skyline reads as a city */
+  if (style === "city") {
+    ctx.fillStyle = "rgba(255,214,120,0.55)";
+    for (const bl of blocks) {
+      const cols = Math.floor((bl.w - 8) / 11);
+      const rows = Math.floor((baseY - bl.top - 10) / 14);
+      for (let cx = 0; cx < cols; cx++) {
+        for (let ry = 0; ry < rows; ry++) {
+          if (hash1(bl.seed * 13.7 + cx * 3.1 + ry * 7.9) > 0.62) continue;
+          ctx.fillRect(bl.x + 6 + cx * 11, bl.top + 8 + ry * 14, 3.5, 5);
+        }
+      }
+    }
+  }
 }
 
 /* ---------- terrain ---------- */
@@ -896,29 +989,29 @@ function drawTerrain(left, right, top, bottom) {
   ctx.lineTo(i0 * DX, yb);
   ctx.closePath();
   const dg = ctx.createLinearGradient(0, top, 0, top + (bottom - top) * 1.4);
-  dg.addColorStop(0, "#0a1526");
-  dg.addColorStop(0.55, "#070d1a");
-  dg.addColorStop(1, "#04060d");
+  dg.addColorStop(0, STAGE.ground[0]);
+  dg.addColorStop(0.55, STAGE.ground[1]);
+  dg.addColorStop(1, STAGE.ground[2]);
   ctx.fillStyle = dg;
   ctx.fill();
 
   /* two subsurface bands */
   bandPath(i0, i1, 54);
-  ctx.fillStyle = "#0a1e30";
+  ctx.fillStyle = STAGE.band1;
   ctx.fill();
   bandPath(i0, i1, 18);
-  ctx.fillStyle = "#123a52";
+  ctx.fillStyle = STAGE.band2;
   ctx.fill();
 
   /* neon crust */
   surfacePath(i0, i1);
-  ctx.strokeStyle = "#3ce7c4";
+  ctx.strokeStyle = STAGE.crust;
   ctx.lineWidth = 2.6 / camScale();
   ctx.stroke();
 
   /* tufts and rocks */
   const sc = camScale();
-  ctx.fillStyle = "rgba(60,231,196,0.35)";
+  ctx.fillStyle = STAGE.tuft;
   for (let i = i0; i <= i1; i += 2) {
     const hsh = hash1(i * 1.7);
     if (hsh > 0.34) continue;
@@ -1449,17 +1542,24 @@ function listGeom(n) {
       buy: { x: W - pad - buyW, y: y + rowH * 0.17, w: buyW, h: rowH * 0.66 }
     });
   }
-  const tw = (W - pad * 2 - m * 0.02) / 2, th = Math.max(24, m * 0.058);
+  const th = Math.max(24, m * 0.058);
   const ty = pad + m * 0.096;
+  const tg = Math.max(4, m * 0.014);
+  const tw = (W - pad * 2 - tg * 2) / 3;
   const tabs = [
     { x: pad, y: ty, w: tw, h: th },
-    { x: pad + tw + m * 0.02, y: ty, w: tw, h: th }
+    { x: pad + tw + tg, y: ty, w: tw, h: th },
+    { x: pad + (tw + tg) * 2, y: ty, w: tw, h: th }
   ];
   const bw = Math.min(W * 0.44, m * 0.48), bh = Math.max(30, m * 0.072);
   return { rows: rows, tabs: tabs, back: { x: (W - bw) / 2, y: H - pad - bh, w: bw, h: bh }, rowH: rowH };
 }
 
-function tabCount() { return S.shopTab === "garage" ? VEHICLES.length : PARTS.length; }
+function tabCount() {
+  if (S.shopTab === "garage") return VEHICLES.length;
+  if (S.shopTab === "stage") return STAGES.length;
+  return PARTS.length;
+}
 
 function openShop() {
   S.shopFrom = S.phase;
@@ -1500,14 +1600,36 @@ function vehicleTap(v) {
   }
 }
 
+function stageTap(st) {
+  if (WALLET.stages.indexOf(st.id) < 0) {
+    if (WALLET.coins < st.cost) { sfxDeny(); return; }
+    WALLET.coins -= st.cost;
+    WALLET.stages.push(st.id);
+    WALLET.stage = st.id;
+    saveSave();
+    applyStage(st.id);
+    sfxBuy();
+    return;
+  }
+  if (WALLET.stage !== st.id) {
+    WALLET.stage = st.id;
+    saveSave();
+    applyStage(st.id);
+    sfxBuy();
+  }
+}
+
 function shopTap(x, y) {
   const g = listGeom(tabCount());
   if (inRect(x, y, g.back)) { S.phase = S.shopFrom === "over" ? "over" : "ready"; return; }
   if (inRect(x, y, g.tabs[0])) { S.shopTab = "up"; return; }
   if (inRect(x, y, g.tabs[1])) { S.shopTab = "garage"; return; }
+  if (inRect(x, y, g.tabs[2])) { S.shopTab = "stage"; return; }
   for (let i = 0; i < g.rows.length; i++) {
     if (!inRect(x, y, g.rows[i].buy)) continue;
-    if (S.shopTab === "garage") vehicleTap(VEHICLES[i]); else buyPart(PARTS[i]);
+    if (S.shopTab === "garage") vehicleTap(VEHICLES[i]);
+    else if (S.shopTab === "stage") stageTap(STAGES[i]);
+    else buyPart(PARTS[i]);
     return;
   }
 }
@@ -1515,12 +1637,13 @@ function shopTap(x, y) {
 function drawShop() {
   const m = Math.min(W, H), pad = Math.max(12, m * 0.032);
   const garage = S.shopTab === "garage";
+  const stagesTab = S.shopTab === "stage";
   const g = listGeom(tabCount());
 
   ctx.fillStyle = "#07080f";
   ctx.fillRect(0, 0, W, H);
   const hg = ctx.createLinearGradient(0, 0, 0, H * 0.6);
-  hg.addColorStop(0, garage ? "rgba(60,231,196,0.16)" : "rgba(124,77,255,0.18)");
+  hg.addColorStop(0, garage ? "rgba(60,231,196,0.16)" : stagesTab ? "rgba(255,179,71,0.16)" : "rgba(124,77,255,0.18)");
   hg.addColorStop(1, "rgba(124,77,255,0)");
   ctx.fillStyle = hg;
   ctx.fillRect(0, 0, W, H * 0.6);
@@ -1529,7 +1652,7 @@ function drawShop() {
   ctx.textAlign = "left";
   ctx.fillStyle = "#eef2ff";
   ctx.font = "800 " + Math.round(m * 0.07) + "px system-ui,-apple-system,Segoe UI,sans-serif";
-  ctx.fillText(garage ? "GARAGE" : "SHOP", pad, pad + m * 0.048);
+  ctx.fillText(garage ? "GARAGE" : stagesTab ? "STAGES" : "SHOP", pad, pad + m * 0.048);
 
   ctx.textAlign = "right";
   ctx.fillStyle = "#ffd75e";
@@ -1541,10 +1664,11 @@ function drawShop() {
   ctx.arc(W - pad - cw - m * 0.026, pad + m * 0.048, m * 0.018, 0, 6.2832);
   ctx.fill();
 
-  const labels = ["UPGRADES", "GARAGE"];
-  for (let i = 0; i < 2; i++) {
+  const labels = ["UPGRADES", "GARAGE", "STAGES"];
+  const active = S.shopTab === "garage" ? 1 : S.shopTab === "stage" ? 2 : 0;
+  for (let i = 0; i < 3; i++) {
     const t = g.tabs[i];
-    const on = (i === 1) === garage;
+    const on = i === active;
     roundRectPath(t.x, t.y, t.w, t.h, Math.min(10, t.h * 0.34));
     ctx.fillStyle = on ? "rgba(255,255,255,0.13)" : "rgba(255,255,255,0.04)";
     ctx.fill();
@@ -1557,7 +1681,9 @@ function drawShop() {
     ctx.fillText(labels[i], t.x + t.w / 2, t.y + t.h / 2);
   }
 
-  if (garage) drawGarageRows(g, m); else drawUpgradeRows(g, m);
+  if (garage) drawGarageRows(g, m);
+  else if (stagesTab) drawStageRows(g, m);
+  else drawUpgradeRows(g, m);
 
   const bk = g.back;
   roundRectPath(bk.x, bk.y, bk.w, bk.h, Math.min(12, bk.h * 0.32));
@@ -1671,6 +1797,46 @@ function drawGarageRows(g, m) {
     ctx.fillStyle = inUse ? "#9ffff0" : afford ? "#9ffff0" : owned ? "#dbe6ff" : "rgba(200,215,255,0.45)";
     ctx.font = "700 " + Math.round(Math.min(b.h * 0.40, m * 0.030)) + "px system-ui,sans-serif";
     ctx.fillText(inUse ? "IN USE" : owned ? "SELECT" : String(v.cost), b.x + b.w / 2, b.y + b.h / 2);
+  }
+}
+
+function drawStageRows(g, m) {
+  for (let i = 0; i < STAGES.length; i++) {
+    const st = STAGES[i], r = g.rows[i], b = r.buy;
+    const owned = WALLET.stages.indexOf(st.id) >= 0;
+    const inUse = WALLET.stage === st.id;
+    const afford = !owned && WALLET.coins >= st.cost;
+
+    rowFrame(r, inUse);
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = owned ? "#e8eeff" : "rgba(232,238,255,0.6)";
+    ctx.font = "700 " + Math.round(Math.min(r.h * 0.17, m * 0.040)) + "px system-ui,sans-serif";
+    ctx.fillText(st.name, r.x + r.h * 0.22, r.y + r.h * 0.30);
+    ctx.fillStyle = "rgba(190,205,235,0.5)";
+    ctx.font = "500 " + Math.round(Math.min(r.h * 0.125, m * 0.028)) + "px system-ui,sans-serif";
+    ctx.fillText(st.desc, r.x + r.h * 0.22, r.y + r.h * 0.54);
+
+    /* a strip of the stage's own colours */
+    const sw = Math.max(10, Math.min(r.h * 0.17, m * 0.030));
+    const sy = r.y + r.h * 0.70;
+    const swatches = [st.sky[2], st.crust, st.band2];
+    for (let k = 0; k < 3; k++) {
+      roundRectPath(r.x + r.h * 0.22 + k * (sw * 1.35), sy, sw, sw, sw * 0.3);
+      ctx.fillStyle = swatches[k];
+      ctx.fill();
+    }
+
+    roundRectPath(b.x, b.y, b.w, b.h, Math.min(10, b.h * 0.3));
+    ctx.fillStyle = inUse ? "rgba(60,231,196,0.22)" : afford ? "rgba(60,231,196,0.18)" : owned ? "rgba(255,255,255,0.07)" : "rgba(255,255,255,0.045)";
+    ctx.fill();
+    ctx.strokeStyle = inUse ? "rgba(60,231,196,0.85)" : afford ? "rgba(60,231,196,0.7)" : owned ? "rgba(200,215,255,0.35)" : "rgba(255,255,255,0.13)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.fillStyle = inUse ? "#9ffff0" : afford ? "#9ffff0" : owned ? "#dbe6ff" : "rgba(200,215,255,0.45)";
+    ctx.font = "700 " + Math.round(Math.min(b.h * 0.40, m * 0.030)) + "px system-ui,sans-serif";
+    ctx.fillText(inUse ? "IN USE" : owned ? "SELECT" : String(st.cost), b.x + b.w / 2, b.y + b.h / 2);
   }
 }
 
@@ -2021,6 +2187,7 @@ function probe() {
 loadBest();
 loadMute();
 loadSave();
+applyStage(WALLET.stage);
 applyVehicle(WALLET.car);
 genX = 200;
 generateItemsTo(2600);
